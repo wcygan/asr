@@ -152,7 +152,9 @@ struct AllPipes {
     rmsnorm_quant_i8: Pipe,
     rmsnorm_bf16: Pipe,
     fused_swiglu_quant_i8: Pipe,
+    quant_i8_3840: Pipe,
     w8a8_64x64_bi: Pipe,
+    w8a8_64x64_swiglu_bi: Pipe,
     w8a8_dksk_32x32_k2_bi: Pipe,
     w8a8_64x64_bi_rh: Pipe,
     w8a8_dksk_32x32_k4_bi_rh: Pipe,
@@ -334,7 +336,9 @@ impl CohereMetalEngine {
             rmsnorm_quant_i8: enc_lib.pipeline("rmsnorm_quant_i8_d1280", &[])?,
             rmsnorm_bf16: enc_lib.pipeline("rmsnorm_bf16_d1280", &[])?,
             fused_swiglu_quant_i8: enc_lib.pipeline("fused_swiglu_quant_i8_3840", &[])?,
+            quant_i8_3840: enc_lib.pipeline("quant_i8_3840", &[])?,
             w8a8_64x64_bi: enc_lib.pipeline("nax_w8a8_64x64_bi", &[])?,
+            w8a8_64x64_swiglu_bi: enc_lib.pipeline("nax_w8a8_64x64_swiglu_bi", &[])?,
             w8a8_dksk_32x32_k2_bi: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2_bi", &[])?,
             w8a8_64x64_bi_rh: enc_lib.pipeline("nax_w8a8_64x64_bi_rh", &[])?,
             w8a8_dksk_32x32_k4_bi_rh: enc_lib.pipeline("nax_w8a8_dksk_32x32_k4_bi_rh", &[])?,
@@ -359,7 +363,7 @@ impl CohereMetalEngine {
 
             sub_conv0_silu: dec_lib.pipeline("sub_conv0_silu", &[])?,
             sub_dwconv2d: dec_lib.pipeline("sub_dwconv2d", &[])?,
-            sub_pwconv2d_silu: dec_lib.pipeline("sub_pwconv2d_silu", &[])?,
+            sub_pwconv2d_silu: dec_lib.pipeline("sub_pwconv2d_silu_tiled", &[])?,
             sub_transpose_flatten: dec_lib.pipeline("sub_transpose_flatten", &[])?,
             sub_linear_nax: dec_lib.pipeline("sub_linear_nax", &[])?,
             enc_bridge_bf16: dec_lib.pipeline("enc_bridge_bf16", &[])?,
@@ -781,7 +785,7 @@ impl CohereMetalEngine {
         cb.set_bytes(2, &count)?;
         cb.dispatch((count.div_ceil(256), 1, 1), (256, 1, 1));
 
-        // Conv0: [mel_t, 128] -> [h1, 64, 256]
+        // Conv0: [mel_t, 128] -> [h1, 64, 256] (shared-memory 3x17 input patch per 8 ow)
         let p0 = SubConvParams {
             h_in: mel_t as i32,
             w_in: 128,
@@ -794,9 +798,9 @@ impl CohereMetalEngine {
         cb.set_buf(2, w, self.sub_off.c0_b)?;
         cb.set_buf(3, &self.sub_a, 0)?;
         cb.set_bytes(4, &p0)?;
-        cb.dispatch((32, 8, h1 as u32), (8, 8, 1));
+        cb.dispatch((64 / 8, h1 as u32, 1), (256, 1, 1));
 
-        // DWConv2: [h1, 64, 256] -> [h2, 32, 256]
+        // DWConv2: [h1, 64, 256] -> [h2, 32, 256] (bfloat4 vectorized across channels)
         let p2 = SubConvParams {
             h_in: h1 as i32,
             w_in: 64,
@@ -809,9 +813,9 @@ impl CohereMetalEngine {
         cb.set_buf(2, w, self.sub_off.c2_b)?;
         cb.set_buf(3, &self.sub_b, 0)?;
         cb.set_bytes(4, &p2)?;
-        cb.dispatch((32, 4, h2 as u32), (8, 8, 1));
+        cb.dispatch((64 / 8, 32 / 8, h2 as u32), (8, 8, 1));
 
-        // PWConv3 + SiLU: [h2 * 32, 256] -> [h2 * 32, 256]
+        // PWConv3 + SiLU: [h2 * 32, 256] -> [h2 * 32, 256] (NAX 64x64)
         let n_pos2 = (h2 * 32) as i32;
         cb.set_pipeline(&self.pipes.sub_pwconv2d_silu);
         cb.set_buf(0, &self.sub_b, 0)?;
@@ -819,9 +823,9 @@ impl CohereMetalEngine {
         cb.set_buf(2, w, self.sub_off.c3_b)?;
         cb.set_buf(3, &self.sub_a, 0)?;
         cb.set_bytes(4, &n_pos2)?;
-        cb.dispatch((32, (n_pos2 as u32).div_ceil(8), 1), (8, 8, 1));
+        cb.dispatch(((n_pos2 as u32).div_ceil(8), 1, 1), (256, 1, 1));
 
-        // DWConv5: [h2, 32, 256] -> [enc_t, 16, 256]
+        // DWConv5: [h2, 32, 256] -> [enc_t, 16, 256] (bfloat4 vectorized across channels)
         let p5 = SubConvParams {
             h_in: h2 as i32,
             w_in: 32,
@@ -834,9 +838,9 @@ impl CohereMetalEngine {
         cb.set_buf(2, w, self.sub_off.c5_b)?;
         cb.set_buf(3, &self.sub_b, 0)?;
         cb.set_bytes(4, &p5)?;
-        cb.dispatch((32, 2, enc_t as u32), (8, 8, 1));
+        cb.dispatch((64 / 8, 16 / 8, enc_t as u32), (8, 8, 1));
 
-        // PWConv6 + SiLU: [enc_t * 16, 256] -> [enc_t * 16, 256]
+        // PWConv6 + SiLU: [enc_t * 16, 256] -> [enc_t * 16, 256] (NAX 64x64)
         let n_pos3 = (enc_t * 16) as i32;
         cb.set_pipeline(&self.pipes.sub_pwconv2d_silu);
         cb.set_buf(0, &self.sub_b, 0)?;
@@ -844,7 +848,7 @@ impl CohereMetalEngine {
         cb.set_buf(2, w, self.sub_off.c6_b)?;
         cb.set_buf(3, &self.sub_a, 0)?;
         cb.set_bytes(4, &n_pos3)?;
-        cb.dispatch((32, (n_pos3 as u32).div_ceil(8), 1), (8, 8, 1));
+        cb.dispatch(((n_pos3 as u32).div_ceil(8), 1, 1), (256, 1, 1));
 
         // Coalesced channel-major transpose [enc_t, 16, 256] -> [enc_t, 256, 16] (in sub_b)
         let t_i32 = enc_t as i32;
@@ -950,7 +954,26 @@ impl CohereMetalEngine {
             n: (2 * INTER) as i32,
             _pad: 0,
         };
-        if t_len > 96 {
+        if t_len > SHORT_FRAMES {
+            // Issue #5: fuse paired gate+up with SwiGLU before storing 3840 BF16 values/frame.
+            enc.set_pipeline(&self.pipes.w8a8_64x64_swiglu_bi);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            let tiles_n = (INTER as u32) / 64;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, gu_w)?;
+            enc.set_buf(2, w, gu_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, gu_b)?;
+            enc.set_buf(5, &self.gu_buf, 0)?;
+            enc.set_bytes(6, &p_gu)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+
+            enc.set_pipeline(&self.pipes.quant_i8_3840);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, &self.h_q, 0)?;
+            enc.set_buf(2, &self.h_s, 0)?;
+            enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
+        } else if t_len > 96 {
             enc.set_pipeline(&self.pipes.w8a8_64x64_bi);
             let tiles_m = (t_len as u32).div_ceil(64);
             let tiles_n = (2 * INTER as u32) / 64;
@@ -963,6 +986,12 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_gu)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+
+            enc.set_pipeline(&self.pipes.fused_swiglu_quant_i8);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, &self.h_q, 0)?;
+            enc.set_buf(2, &self.h_s, 0)?;
+            enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2_bi);
             let tiles_m = (t_len as u32).div_ceil(32);
@@ -976,13 +1005,13 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_gu)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (64, 1, 1));
-        }
 
-        enc.set_pipeline(&self.pipes.fused_swiglu_quant_i8);
-        enc.set_buf(0, &self.gu_buf, 0)?;
-        enc.set_buf(1, &self.h_q, 0)?;
-        enc.set_buf(2, &self.h_s, 0)?;
-        enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
+            enc.set_pipeline(&self.pipes.fused_swiglu_quant_i8);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, &self.h_q, 0)?;
+            enc.set_buf(2, &self.h_s, 0)?;
+            enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
+        }
 
         let p_dn = LinParams {
             m,

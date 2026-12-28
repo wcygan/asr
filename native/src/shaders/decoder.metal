@@ -20,37 +20,61 @@ struct SubConvParams {
 };
 
 // Stage 0: Conv2d(1 -> 256, k=3, s=2, pad=1) + SiLU
-// Input: [H_in, W_in] bf16; Weight: [256, 3, 3, 1] bf16; Output: [H_out, W_out, 256] bf16
+// Shared-memory patch: all 256 output channels share 3 x 17 input scalars per 8 ow outputs.
+// Exact kh=0..3, kw=0..3 accumulation order -> bit-identical to scalar sub_conv0_silu.
 kernel void sub_conv0_silu(
     const device bfloat* X [[buffer(0)]],
     const device bfloat* W [[buffer(1)]],
     const device bfloat* B [[buffer(2)]],
     device bfloat* Y [[buffer(3)]],
     constant SubConvParams& p [[buffer(4)]],
-    uint3 gid [[thread_position_in_grid]])
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    int oc = int(gid.x);
-    int ow = int(gid.y);
-    int oh = int(gid.z);
-    if (oc >= 256 || ow >= p.W_out || oh >= p.H_out) return;
+    int ow_base = int(tgp.x) * 8;
+    int oh = int(tgp.y);
+    if (oh >= p.H_out) return;
 
-    float acc = float(B[oc]);
-    const device bfloat* w_oc = W + oc * 9;
-    for (int kh = 0; kh < 3; ++kh) {
+    threadgroup float x_tg[3][17];
+    if (tid < 51) {
+        int kh = int(tid) / 17;
+        int ix = int(tid) % 17;
         int ih = oh * 2 + kh - 1;
-        if (ih < 0 || ih >= p.H_in) continue;
-        for (int kw = 0; kw < 3; ++kw) {
-            int iw = ow * 2 + kw - 1;
-            if (iw < 0 || iw >= p.W_in) continue;
-            acc += float(X[ih * p.W_in + iw]) * float(w_oc[kh * 3 + kw]);
-        }
+        int iw = ow_base * 2 + ix - 1;
+        x_tg[kh][ix] = (ih >= 0 && ih < p.H_in && iw >= 0 && iw < p.W_in)
+            ? float(X[ih * p.W_in + iw]) : 0.0f;
     }
-    float v = float(static_cast<bfloat>(acc));
-    Y[(oh * p.W_out + ow) * 256 + oc] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int oc = int(tid);
+    const device bfloat* w_oc = W + oc * 9;
+    float bias = float(B[oc]);
+    float w00 = float(w_oc[0]), w01 = float(w_oc[1]), w02 = float(w_oc[2]);
+    float w10 = float(w_oc[3]), w11 = float(w_oc[4]), w12 = float(w_oc[5]);
+    float w20 = float(w_oc[6]), w21 = float(w_oc[7]), w22 = float(w_oc[8]);
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int ow = ow_base + i;
+        if (ow >= p.W_out) break;
+        int base_x = i * 2;
+        float acc = bias;
+        acc += x_tg[0][base_x + 0] * w00;
+        acc += x_tg[0][base_x + 1] * w01;
+        acc += x_tg[0][base_x + 2] * w02;
+        acc += x_tg[1][base_x + 0] * w10;
+        acc += x_tg[1][base_x + 1] * w11;
+        acc += x_tg[1][base_x + 2] * w12;
+        acc += x_tg[2][base_x + 0] * w20;
+        acc += x_tg[2][base_x + 1] * w21;
+        acc += x_tg[2][base_x + 2] * w22;
+        float v = float(static_cast<bfloat>(acc));
+        Y[(oh * p.W_out + ow) * 256 + oc] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+    }
 }
 
-// Stage 1/2a: Depthwise Conv2d(256, k=3, s=2, pad=1, groups=256)
-// Input: [H_in, W_in, 256] bf16; Weight: [256, 3, 3, 1] bf16; Output: [H_out, W_out, 256] bf16
+// Stage 1/2a: Depthwise Conv2d(256, k=3, s=2, pad=1, groups=256) vectorized bfloat4 across channels.
+// Exact kh=0..3, kw=0..3 accumulation order -> bit-identical to scalar sub_dwconv2d.
 kernel void sub_dwconv2d(
     const device bfloat* X [[buffer(0)]],
     const device bfloat* W [[buffer(1)]],
@@ -59,47 +83,96 @@ kernel void sub_dwconv2d(
     constant SubConvParams& p [[buffer(4)]],
     uint3 gid [[thread_position_in_grid]])
 {
-    int c = int(gid.x);
+    int c4 = int(gid.x);
     int ow = int(gid.y);
     int oh = int(gid.z);
-    if (c >= 256 || ow >= p.W_out || oh >= p.H_out) return;
+    if (c4 >= 64 || ow >= p.W_out || oh >= p.H_out) return;
 
-    float acc = float(B[c]);
-    const device bfloat* w_c = W + c * 9;
+    int c = c4 << 2;
+    const device bfloat4* b4 = reinterpret_cast<const device bfloat4*>(B);
+    float4 acc = float4(b4[c4]);
+    float w[4][9];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const device bfloat* wc = W + (c + j) * 9;
+        #pragma unroll
+        for (int t = 0; t < 9; ++t) w[j][t] = float(wc[t]);
+    }
     for (int kh = 0; kh < 3; ++kh) {
         int ih = oh * 2 + kh - 1;
         if (ih < 0 || ih >= p.H_in) continue;
         for (int kw = 0; kw < 3; ++kw) {
             int iw = ow * 2 + kw - 1;
             if (iw < 0 || iw >= p.W_in) continue;
-            acc += float(X[(ih * p.W_in + iw) * 256 + c]) * float(w_c[kh * 3 + kw]);
+            const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + (ih * p.W_in + iw) * 256);
+            float4 xv = float4(x4[c4]);
+            int t = kh * 3 + kw;
+            acc.x += xv.x * w[0][t];
+            acc.y += xv.y * w[1][t];
+            acc.z += xv.z * w[2][t];
+            acc.w += xv.w * w[3][t];
         }
     }
-    Y[(oh * p.W_out + ow) * 256 + c] = static_cast<bfloat>(acc);
+    device bfloat4* y4 = reinterpret_cast<device bfloat4*>(Y + (oh * p.W_out + ow) * 256);
+    y4[c4] = static_cast<bfloat4>(acc);
 }
 
-// Stage 1/2b: Pointwise Conv2d(256 -> 256, k=1) + SiLU
-// Input: [N_pos, 256] bf16; Weight: [256, 256] bf16; Output: [N_pos, 256] bf16
-kernel void sub_pwconv2d_silu(
+// Stage 1/2b: Pointwise Conv2d(256 -> 256, k=1) + SiLU (exact tiled kernel)
+// Stages 8 input rows (4 KiB) in threadgroup memory shared across all 256 output channels.
+// Each thread owns 1 output channel across 8 positions -> 256x less X load, 8x less W load.
+// Exact sequential k=0..64 dot(float4, float4) order -> bit-identical to original scalar kernel.
+kernel void sub_pwconv2d_silu_tiled(
     const device bfloat* X [[buffer(0)]],
     const device bfloat* W [[buffer(1)]],
     const device bfloat* B [[buffer(2)]],
     device bfloat* Y [[buffer(3)]],
     constant int32_t& N_pos [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
+    uint tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    int oc = int(gid.x);
-    int pos = int(gid.y);
-    if (oc >= 256 || pos >= N_pos) return;
+    constexpr int TM = 8;
+    int pos_base = int(tgp) * TM;
+    threadgroup bfloat4 x_tg[TM][64];
 
-    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + pos * 256);
-    const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(W + oc * 256);
-    float acc = float(B[oc]);
-    for (int k = 0; k < 64; ++k) {
-        acc += dot(float4(x4[k]), float4(w4[k]));
+    // 256 threads load 8 x 64 = 512 bfloat4s (2 loads/thread)
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        int idx = int(tid) + p * 256;
+        int m = idx >> 6;
+        int k = idx & 63;
+        int pos = pos_base + m;
+        if (pos < N_pos) {
+            const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + int64_t(pos) * 256);
+            x_tg[m][k] = x4[k];
+        } else {
+            x_tg[m][k] = static_cast<bfloat4>(float4(0.0f));
+        }
     }
-    float v = float(static_cast<bfloat>(acc));
-    Y[pos * 256 + oc] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int oc = int(tid);
+    const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(W + oc * 256);
+    float b_val = float(B[oc]);
+    float acc[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) acc[m] = b_val;
+
+    for (int k = 0; k < 64; ++k) {
+        float4 wv = float4(w4[k]);
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            acc[m] += dot(float4(x_tg[m][k]), wv);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        int pos = pos_base + m;
+        if (pos < N_pos) {
+            float v = float(static_cast<bfloat>(acc[m]));
+            Y[int64_t(pos) * 256 + oc] = static_cast<bfloat>(v / (1.0f + metal::exp(-v)));
+        }
+    }
 }
 
 // Coalesced channel-major transpose: [T, 16, 256] bf16 -> [T, 256, 16] (= [T, 4096]) bf16

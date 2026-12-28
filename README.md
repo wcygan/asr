@@ -7,12 +7,12 @@ Pass the whole collection to one invocation so clips from different files can
 share a GPU batch. Inputs stay untouched. No network, temporary WAVs, model
 server or Python interpreter is needed during transcription.
 
-**M5 Max benchmark.** With a warm model cache, asr transcribed 2 h 24 min
-of meeting audio in a median **10.67 seconds** (812× real time). Grouping
-up to eight clips in the encoder increased throughput by **11.9%** over the
-previous build. All 336 segments matched byte for byte. The default batch
-uses about 106 MiB more scratch memory. See the
-[benchmark and reproduction steps](#fastconformer-throughput-on-m5-max).
+**M5 Max benchmark.** With a warm model cache, asr transcribed 2 h 27 min
+(8,837.9 s, 346 segments) of meeting audio in a median **10.58 seconds**
+(836× real time; **9.79 s / 903×** on a cool run), **1.084× faster** than
+`655d4c5`. All 346 primary segments and 191 held-out segments matched byte for
+byte, with +14 MiB peak memory (3.48 GiB). See the
+[benchmark and reproduction steps](#exact-output-tier-1-and-tier-2-optimizations-on-m5-max).
 
 ## Quick start
 
@@ -164,6 +164,73 @@ the Blood/native boundary. For background see Apple's
 The workload comprised two long English meeting recordings in M4A format.
 FFmpeg decoded 138,583,005 mono samples, or 2 h 24 min 21.44 s, yielding 336
 segments. No recordings, transcripts or model weights are included.
+
+### Exact-output Tier 1 and Tier 2 optimizations on M5 Max
+
+Building on [655d4c5](https://github.com/wcygan/asr/commit/655d4c5), these
+changes keep the full 2B model, quantization, segmentation, 128-slot decoder,
+and existing `.nmw` weight cache intact while cutting both encoder/prompt and
+decoder time:
+
+* **Split decoder RMSNorm + multi-row exact GEMV ([#2](https://github.com/wcygan/asr/issues/2)).**
+  Swapped projection grids from `(N/32, M)` to `(M, N/32)` for weight L2/SLC
+  locality, separated the exact 8-simdgroup `dec_rmsnorm_1024_v16`, and added
+  zero-threadgroup-memory multi-row kernels (`BR=4, RPS=2`; SwiGLU `BR=4, RPS=1`).
+  An active-width sweep (`M = 1, 8, 32, 64, 128`, 18,796 row-steps) placed the
+  crossover at `m >= 16`: fused single-row wins at `M = 1` (-4.6%) and `M = 8`
+  (-9.2%), while split + `BR=4/RPS=2` wins at `M = 32` (-3.0%), `M = 64`
+  (-11.2%), and `M = 128` (**-16.1%**).
+* **Deferred batched prompt prefill ([#3](https://github.com/wcygan/asr/issues/3)).**
+  Prompts are queued during encoding and run in `prompts()` in batches of up to
+  21 clips (126 rows inside existing `WIDTH=128` buffers, zero extra memory),
+  with `dec_rmsnorm_1024_gather` projecting only the final prompt row.
+  Measured `prompt_ms` fell from **615.4 ms to 47.1 ms (13.06×)**.
+* **Encoder NAX tuning ([#4](https://github.com/wcygan/asr/issues/4)).**
+  The retained microbenchmark (`native/examples/bench_gemm.rs`) verified the
+  INT32 oracle on odd `M` (0 mismatches) and showed `64 × 64` with
+  `execution_simdgroups<4>` and `dynamic_extent` already reaches **117.8 TOPS**
+  W8A8; larger tiles (`128 × 64`, `64 × 128`, `128 × 128`) and explicit K-loops
+  did not beat it. Adding 2D swizzled tile traversal (`SWZ_G=4`) on
+  `nax_lin_dynk_impl` and widening W8A16 `o_proj`/`pw2` to `64 × 64` + swizzle
+  improved all five benchmarked shapes by **1.03–1.07×**.
+* **Fused paired gate/up + SwiGLU ([#5](https://github.com/wcygan/asr/issues/5)).**
+  For `t_len > 256`, `nax_w8a8_64x64_swiglu_bi` reuses activations hot in L1/L2
+  across gate and up weight slices directly from the existing layout, preserves
+  exact BF16 rounding of both branches, and writes 3,840 BF16 values per frame
+  instead of 7,680 (**-160 GB** logical `gu_buf` traffic). A lean
+  `quant_i8_3840` kernel performs exact row quantization with zero `exp()`
+  calls. In `native/examples/bench_swiglu.rs`, `M = 2555` improved from 0.526
+  to **0.507 ms (1.04×)** and `M = 2581` from 0.541 to **0.501 ms (1.08×)**
+  with bit-exact `h_q`/`h_s`.
+* **Exact subsampler acceleration.**
+  Across 346 clips, exact subsampler time dropped from **472.7 ms to 238.8 ms
+  (1.98×, -233.9 ms)**: `sub_conv0_silu` stages a shared 3 × 17 input patch
+  across all 256 output channels (`124.7 → 30.7 ms`, **4.06×**), `sub_dwconv2d`
+  vectorizes 4 channels per thread with `bfloat4` (`66.5 → 36.3 ms`, **1.83×**),
+  and `sub_pwconv2d_silu_tiled` stages 8 input rows in threadgroup memory while
+  preserving the exact `k = 0..64` `dot(float4, float4)` order (`235.6 → 125.1 ms`,
+  **1.88×**). An MPP NAX pointwise prototype reached 28.9 ms but drifted on
+  JSONL SHA-256 and was replaced with the exact tiled kernel.
+
+In four warmed alternating pairs on the 2-file long-form workload (8,837.9 s,
+346 segments, Xcode 26.6 SDK, macOS 26.5.2):
+
+| Build | Median wall | Audio s / wall s | Cool Pair 1 | Peak memory | Changed rows |
+|---|---:|---:|---:|---:|---:|
+| `655d4c5` | 11.460 s | 771 | 9.959 s | 3.46 GiB | 0 |
+| Tier 1 + Tier 2 | **10.577 s** | **836** | **9.786 s (903×)** | 3.48 GiB | **0** |
+
+That is **1.084×** end-to-end vs `655d4c5` (-883 ms median, **1.034×** / -365 ms
+incremental from Tier 1 `c363366`). On a held-out 2-file workload (4,819.6 s,
+191 segments), wall time moved from 6.178 s to **5.959 s (1.037×)** with 0
+changed rows. Separate internal checks matched byte-for-byte on per-clip greedy
+token IDs through EOS (all 346 clips) and valid layer-48 BF16 rows before
+`out_norm` (283,031,040 bytes).
+
+```sh
+cargo run --release --locked --manifest-path native/Cargo.toml --example bench_gemm
+cargo run --release --locked --manifest-path native/Cargo.toml --example bench_swiglu
+```
 
 ### FastConformer throughput on M5 Max
 

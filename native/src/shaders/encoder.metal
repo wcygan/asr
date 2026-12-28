@@ -160,6 +160,55 @@ kernel void rmsnorm_bf16_d1280(
     }
 }
 
+// Lean INT8 quant reading 3840 BF16 values/frame after fused SwiGLU (zero exp() calls).
+// Preserves the exact 192-thread / 6-simdgroup reduction tree of fused_swiglu_quant_i8_3840.
+kernel void quant_i8_3840(
+    const device bfloat* X [[buffer(0)]],
+    device int8_t* Q [[buffer(1)]],
+    device float* S [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int I = 3840;
+    constexpr int TG = 192;
+    constexpr int ITERS4 = 5;
+
+    const device bfloat4* xr4 = reinterpret_cast<const device bfloat4*>(X + int64_t(row) * I);
+    device char4* qr4 = reinterpret_cast<device char4*>(Q + int64_t(row) * I);
+
+    float4 vals[ITERS4];
+    float local_max = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < ITERS4; ++j) {
+        int idx = int(tid) + j * TG;
+        float4 s = float4(xr4[idx]);
+        vals[j] = s;
+        float4 av = fabs(s);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    local_max = simd_max(local_max);
+    threadgroup float sg_max[6];
+    if (lane == 0) sg_max[sg] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])), max(sg_max[4], sg_max[5]));
+    float sc = max(rmax / 127.0f, 1e-8f);
+    float inv_sc = 1.0f / sc;
+    if (tid == 0) S[row] = sc;
+
+    #pragma unroll
+    for (int j = 0; j < ITERS4; ++j) {
+        int idx = int(tid) + j * TG;
+        float4 qf = clamp(rint(vals[j] * inv_sc), -127.0f, 127.0f);
+        qr4[idx] = char4(
+            static_cast<int8_t>(qf.x),
+            static_cast<int8_t>(qf.y),
+            static_cast<int8_t>(qf.z),
+            static_cast<int8_t>(qf.w));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Fused SwiGLU + rowwise INT8 quant (I = 3840)
 // ---------------------------------------------------------------------------
@@ -436,6 +485,105 @@ kernel void nax_lin_splitk_impl(
         Dout.store(d);
     } else {
         Dout.store(tY);
+    }
+}
+
+// Fused paired gate+up projection with encoder SwiGLU (Issue #5, zero weight repacking).
+// Stores 3840 BF16 values per frame instead of 7680, halving gu_buf traffic.
+// Preserves exact BF16 rounding of both gate and up branches before SiLU and multiply.
+kernel void nax_w8a8_64x64_swiglu_bi(
+    const device int8_t* A [[buffer(0)]],
+    const device int8_t* B [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    const device float* SA [[buffer(3)]],
+    const device bfloat* BIAS [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant LinParams& p [[buffer(6)]],
+    uint tgp [[threadgroup_position_in_grid]])
+{
+    constexpr int TSM = 64;
+    constexpr int TSN = 64;
+    constexpr int I = 3840;
+    const int M = p.M;
+    const int K = p.K;
+
+    const int tiles_m = (M + TSM - 1) / TSM;
+    const int tiles_n = I / TSN;
+    constexpr int SWZ_G = 4;
+    const int grp_size = SWZ_G * tiles_n;
+    const int grp = int(tgp) / grp_size;
+    const int first_m = grp * SWZ_G;
+    const int gm = min(SWZ_G, tiles_m - first_m);
+    const int local = int(tgp) % grp_size;
+    const int tile_m = first_m + (local % gm);
+    const int tile_n = local / gm;
+    const int m_off = tile_m * TSM;
+    const int rows = min(TSM, M - m_off);
+    const int n_off = tile_n * TSN;
+
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    using a_t_ = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
+    using b_t_ = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
+    using y_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TSM, TSN, metal::dynamic_extent, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+
+    a_t_ tA((device int8_t*)(A + int64_t(m_off) * K), extents_t(K, rows), strides_t{1, K});
+    b_t_ tBg((device int8_t*)(B + int64_t(n_off) * K), extents_t(K, TSN), strides_t{1, K});
+    b_t_ tBu((device int8_t*)(B + int64_t(n_off + I) * K), extents_t(K, TSN), strides_t{1, K});
+
+    auto Dacc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBg), int32_t>();
+    auto Dg = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tBg), bfloat>();
+    const bool full_m = (rows == TSM);
+
+    if (full_m) {
+        auto a = tA.template slice<metal::dynamic_extent, TSM>(0, 0);
+        auto b = tBg.template slice<metal::dynamic_extent, TSN>(0, 0);
+        op.run(a, b, Dacc);
+    } else {
+        op.run(tA, tBg, Dacc);
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) {
+        auto idx = Dacc.get_multidimensional_index(i);
+        int c = idx[0];
+        int r = idx[1];
+        float d = float(Dacc[i]) * SW[n_off + c];
+        if (r < rows) d *= SA[m_off + r];
+        d += float(BIAS[n_off + c]);
+        Dg[i] = static_cast<bfloat>(d);
+    }
+
+    if (full_m) {
+        auto a = tA.template slice<metal::dynamic_extent, TSM>(0, 0);
+        auto b = tBu.template slice<metal::dynamic_extent, TSN>(0, 0);
+        op.run(a, b, Dacc);
+    } else {
+        op.run(tA, tBu, Dacc);
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) {
+        auto idx = Dacc.get_multidimensional_index(i);
+        int c = idx[0];
+        int r = idx[1];
+        float u_f = float(Dacc[i]) * SW[n_off + I + c];
+        if (r < rows) u_f *= SA[m_off + r];
+        u_f += float(BIAS[n_off + I + c]);
+        float g = float(Dg[i]);
+        float u = float(static_cast<bfloat>(u_f));
+        Dg[i] = static_cast<bfloat>((g / (1.0f + metal::exp(-g))) * u);
+    }
+
+    y_t_ tY(Y + int64_t(m_off) * I + n_off, extents_t(TSN, rows), strides_t{1, I});
+    if (full_m) {
+        auto d = tY.template slice<TSN, TSM>(0, 0);
+        Dg.store(d);
+    } else {
+        Dg.store(tY);
     }
 }
 
