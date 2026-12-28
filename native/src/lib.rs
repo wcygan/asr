@@ -8,6 +8,6 @@ mod encoder {
 mod engine;
 mod frontend;
 mod host;
-mod metal;
+pub mod metal;
 mod safetensors;
 mod tokenizer;

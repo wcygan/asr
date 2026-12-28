@@ -308,6 +308,34 @@ kernel void dec_embed_i8(
     }
 }
 
+// Strided RMSNorm(1024) gathering the final row of each prompt (exact match to dec_rmsnorm_1024)
+kernel void dec_rmsnorm_1024_gather(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]],
+    constant int32_t& stride [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int64_t src_row = int64_t(row) * stride + (stride - 1);
+    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + src_row * 1024);
+    const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(W);
+    device bfloat4* y4 = reinterpret_cast<device bfloat4*>(Y + int64_t(row) * 1024);
+
+    float4 v0 = float4(x4[tid]);
+    float4 v1 = float4(x4[tid + 128]);
+    float sq = simd_sum(dot(v0, v0) + dot(v1, v1));
+    threadgroup float sg_sq[4];
+    if (lane == 0) sg_sq[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rstd = metal::rsqrt((sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]) * (1.0f / 1024.0f) + DEC_EPS);
+
+    y4[tid] = static_cast<bfloat4>(v0 * rstd * float4(w4[tid]));
+    y4[tid + 128] = static_cast<bfloat4>(v1 * rstd * float4(w4[tid + 128]));
+}
+
 // Decoder RMSNorm (D = 1024, 4 simdgroups = 128 threads)
 kernel void dec_rmsnorm_1024(
     const device bfloat* X [[buffer(0)]],
@@ -389,9 +417,11 @@ kernel void dec_qkv_norm_rope_cache(
     // 8 simdgroups (256 threads): sg 0..7 handles Q head sg; sg 0..3 also handles K/V head sg.
     threadgroup float cos_tg[64];
     threadgroup float sin_tg[64];
-    // During prompt prefill t indexes time. During a batch it indexes
-    // independent rows, all advanced by exactly one token at p.offset.
-    int position = p.offset + (p.batched ? 0 : int(t));
+    // During prompt prefill (batched==0), t indexes time.
+    // During decode batch (batched==1), t indexes clips all at p.offset.
+    // During prompt batch (batched==2), p.offset is prompt length (e.g. 6).
+    int position = (p.batched == 2) ? (int(t) % p.offset)
+                 : (p.offset + (p.batched ? 0 : int(t)));
     float pos = float(position);
     if (tid < 64) {
         float c;
@@ -431,7 +461,8 @@ kernel void dec_qkv_norm_rope_cache(
     }
     // K/V head sg (0..3)
     if (sg < 4) {
-        int kv_pos = position + (p.batched ? int(rows[t].x) * 4 * p.max_kv : 0);
+        int row_idx = (p.batched == 2) ? (int(t) / p.offset) : int(t);
+        int kv_pos = position + (p.batched ? int(rows[row_idx].x) * 4 * p.max_kv : 0);
         int64_t dst_off = (int64_t(sg) * p.max_kv + kv_pos) * 128;
         const device bfloat4* vi = reinterpret_cast<const device bfloat4*>(QKV + row + 1536 + int(sg) * 128);
         device bfloat4* vo = reinterpret_cast<device bfloat4*>(V_CACHE + dst_off);
@@ -529,15 +560,30 @@ kernel void dec_attention_flat(
     float4 qv = float4(q4[lane]) * DEC_ATTN_SCALE;
 
     int64_t kv_head_base = int64_t(kvh) * p.kv_stride * 128;
-    // Negative length selects independently cached clips. Keep KV fixed
-    // and gather by slot even after finished rows have been removed.
-    if (p.kv_len < 0) {
+    // Negative kv_len selects independently cached clips:
+    //   -1: decode batch (1 row per clip)
+    //   -2: prompt batch (|p.offset| rows per clip; offset>0 causal, offset<0 cross)
+    if (p.kv_len == -1) {
         int slot = int(rows[m].x);
         if (is_causal) {
             max_k = p.offset + 1;
             kv_head_base += int64_t(slot) * 4 * p.kv_stride * 128;
         } else {
             max_k = int(rows[m].y);
+            int layer = p.kv_stride;
+            kv_head_base = (int64_t(slot) * 8 * 8 * 460 +
+                            (layer * 8 + h) * max_k) * 128;
+        }
+    } else if (p.kv_len == -2) {
+        int plen = is_causal ? p.offset : -p.offset;
+        int c = m / plen;
+        int lp = m % plen;
+        int slot = int(rows[c].x);
+        if (is_causal) {
+            max_k = lp + 1;
+            kv_head_base += int64_t(slot) * 4 * p.kv_stride * 128;
+        } else {
+            max_k = int(rows[c].y);
             int layer = p.kv_stride;
             kv_head_base = (int64_t(slot) * 8 * 8 * 460 +
                             (layer * 8 + h) * max_k) * 128;
@@ -581,7 +627,7 @@ kernel void dec_gemv_rmsnorm_v16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    uint tgp = grid.x; int row = int(grid.y);
+    int row = int(grid.x); uint tgp = grid.y;
     X += row * 1024; Y += row * N;
     constexpr int NSG = 8;
     constexpr int RPS = 4;
@@ -654,7 +700,7 @@ kernel void dec_gemv_rmsnorm_swiglu_v16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    uint tgp = grid.x; int row = int(grid.y);
+    int row = int(grid.x); uint tgp = grid.y;
     X += row * 1024; Y += row * 3072;
     constexpr int NSG = 8;
     constexpr int RPS = 2;
@@ -734,7 +780,7 @@ kernel void dec_gemv_res_v16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    uint tgp = grid.x; int row = int(grid.y);
+    int row = int(grid.x); uint tgp = grid.y;
     X += row * K; Y += row * 1024; RES += row * 1024;
     constexpr int NSG = 8;
     constexpr int RPS = 4;
@@ -776,6 +822,220 @@ kernel void dec_gemv_res_v16(
         }
     }
 }
+
+// Exact 8-simdgroup RMSNorm(1024) matching dec_gemv_rmsnorm_v16 reduction order
+kernel void dec_rmsnorm_1024_v16(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* NW [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + int64_t(row) * 1024);
+    const device bfloat4* nw4 = reinterpret_cast<const device bfloat4*>(NW);
+    device bfloat4* y4 = reinterpret_cast<device bfloat4*>(Y + int64_t(row) * 1024);
+
+    threadgroup float sg_sq[8];
+    float4 xv = float4(x4[tid]);
+    float sq = simd_sum(dot(xv, xv));
+    if (lane == 0) sg_sq[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]
+                 + sg_sq[4] + sg_sq[5] + sg_sq[6] + sg_sq[7];
+    float rstd = metal::rsqrt(tot_sq * (1.0f / 1024.0f) + DEC_EPS);
+    y4[tid] = static_cast<bfloat4>(xv * rstd * float4(nw4[tid]));
+}
+
+struct DecGemvParams {
+    int32_t M;
+    int32_t K;
+    int32_t N;
+    int32_t _pad;
+};
+
+// Zero-TG-memory multi-row exact INT8 GEMV (optional residual add).
+// Each threadgroup processes BR consecutive clips against NSG*RPS output channels.
+// Every (row, channel) executes the exact same k-loop and simd_sum order as v16.
+template<int BR, int RPS, bool HAS_RES>
+kernel void dec_gemv_mr_impl(
+    const device bfloat* X [[buffer(0)]],
+    const device int8_t* WQ [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    const device bfloat* RES [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant DecGemvParams& p [[buffer(5)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int NSG = 8;
+    const int row_base = int(grid.x) * BR;
+    const int base_n = (int(grid.y) * NSG + int(sg)) * RPS;
+    if (base_n >= p.N || row_base >= p.M) return;
+
+    const int K = p.K;
+    const int N = p.N;
+    const int K16 = K >> 4;
+    const int valid_b = min(BR, p.M - row_base);
+
+    const device int4* wp[RPS];
+    float4 acc[BR][RPS];
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        int rn = min(base_n + r, N - 1);
+        wp[r] = reinterpret_cast<const device int4*>(WQ + int64_t(rn) * K);
+        #pragma unroll
+        for (int b = 0; b < BR; ++b) {
+            acc[b][r] = 0.0f;
+        }
+    }
+
+    for (int k = int(lane); k < K16; k += 32) {
+        int k4 = k << 2;
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            int4 w16 = wp[r][k];
+            float4 w0 = float4(as_type<char4>(w16.x));
+            float4 w1 = float4(as_type<char4>(w16.y));
+            float4 w2 = float4(as_type<char4>(w16.z));
+            float4 w3 = float4(as_type<char4>(w16.w));
+            #pragma unroll
+            for (int b = 0; b < BR; ++b) {
+                if (b < valid_b) {
+                    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + int64_t(row_base + b) * K);
+                    acc[b][r] = fma(float4(x4[k4]),     w0, acc[b][r]);
+                    acc[b][r] = fma(float4(x4[k4 + 1]), w1, acc[b][r]);
+                    acc[b][r] = fma(float4(x4[k4 + 2]), w2, acc[b][r]);
+                    acc[b][r] = fma(float4(x4[k4 + 3]), w3, acc[b][r]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        int rn = base_n + r;
+        float sw = (rn < N) ? SW[rn] : 0.0f;
+        #pragma unroll
+        for (int b = 0; b < BR; ++b) {
+            if (b < valid_b) {
+                float tot = simd_sum(acc[b][r].x + acc[b][r].y + acc[b][r].z + acc[b][r].w) * sw;
+                if (lane == 0 && rn < N) {
+                    int row = row_base + b;
+                    if constexpr (HAS_RES) {
+                        Y[int64_t(row) * N + rn] = static_cast<bfloat>(float(RES[int64_t(row) * N + rn]) + float(static_cast<bfloat>(tot)));
+                    } else {
+                        Y[int64_t(row) * N + rn] = static_cast<bfloat>(tot);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int BR, int RPS>
+kernel void dec_gemv_swiglu_mr_impl(
+    const device bfloat* X [[buffer(0)]],
+    const device int8_t* WQ [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    device bfloat* Y [[buffer(3)]],
+    constant int32_t& M [[buffer(4)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int NSG = 8;
+    const int row_base = int(grid.x) * BR;
+    const int base_n = (int(grid.y) * NSG + int(sg)) * RPS;
+    if (base_n >= 3072 || row_base >= M) return;
+
+    const int valid_b = min(BR, M - row_base);
+    const device int4* wg[RPS];
+    const device int4* wu[RPS];
+    float4 ag[BR][RPS];
+    float4 au[BR][RPS];
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        int rn = min(base_n + r, 3071);
+        wg[r] = reinterpret_cast<const device int4*>(WQ + int64_t(rn) * 1024);
+        wu[r] = reinterpret_cast<const device int4*>(WQ + int64_t(rn + 3072) * 1024);
+        #pragma unroll
+        for (int b = 0; b < BR; ++b) {
+            ag[b][r] = 0.0f;
+            au[b][r] = 0.0f;
+        }
+    }
+
+    #pragma unroll
+    for (int k = int(lane); k < 64; k += 32) {
+        int k4 = k << 2;
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            int4 g16 = wg[r][k];
+            int4 u16 = wu[r][k];
+            float4 gw0 = float4(as_type<char4>(g16.x));
+            float4 gw1 = float4(as_type<char4>(g16.y));
+            float4 gw2 = float4(as_type<char4>(g16.z));
+            float4 gw3 = float4(as_type<char4>(g16.w));
+            float4 uw0 = float4(as_type<char4>(u16.x));
+            float4 uw1 = float4(as_type<char4>(u16.y));
+            float4 uw2 = float4(as_type<char4>(u16.z));
+            float4 uw3 = float4(as_type<char4>(u16.w));
+            #pragma unroll
+            for (int b = 0; b < BR; ++b) {
+                if (b < valid_b) {
+                    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X + int64_t(row_base + b) * 1024);
+                    float4 x0 = float4(x4[k4]);
+                    float4 x1 = float4(x4[k4 + 1]);
+                    float4 x2 = float4(x4[k4 + 2]);
+                    float4 x3 = float4(x4[k4 + 3]);
+                    ag[b][r] = fma(x0, gw0, ag[b][r]);
+                    ag[b][r] = fma(x1, gw1, ag[b][r]);
+                    ag[b][r] = fma(x2, gw2, ag[b][r]);
+                    ag[b][r] = fma(x3, gw3, ag[b][r]);
+                    au[b][r] = fma(x0, uw0, au[b][r]);
+                    au[b][r] = fma(x1, uw1, au[b][r]);
+                    au[b][r] = fma(x2, uw2, au[b][r]);
+                    au[b][r] = fma(x3, uw3, au[b][r]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        int rn = base_n + r;
+        float sg_s = SW[rn];
+        float su_s = SW[rn + 3072];
+        #pragma unroll
+        for (int b = 0; b < BR; ++b) {
+            if (b < valid_b) {
+                float g = float(static_cast<bfloat>(simd_sum(ag[b][r].x + ag[b][r].y + ag[b][r].z + ag[b][r].w) * sg_s));
+                float u = float(static_cast<bfloat>(simd_sum(au[b][r].x + au[b][r].y + au[b][r].z + au[b][r].w) * su_s));
+                if (lane == 0 && rn < 3072) {
+                    Y[int64_t(row_base + b) * 3072 + rn] = static_cast<bfloat>((g / (1.0f + metal::exp(-g))) * u);
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("dec_gemv_mr4_r2")]]
+kernel void dec_gemv_mr_impl<4, 2, false>(
+    const device bfloat*, const device int8_t*, const device float*, const device bfloat*,
+    device bfloat*, constant DecGemvParams&, uint2, uint, uint);
+
+template [[host_name("dec_gemv_res_mr4_r2")]]
+kernel void dec_gemv_mr_impl<4, 2, true>(
+    const device bfloat*, const device int8_t*, const device float*, const device bfloat*,
+    device bfloat*, constant DecGemvParams&, uint2, uint, uint);
+
+template [[host_name("dec_gemv_swiglu_mr4_r1")]]
+kernel void dec_gemv_swiglu_mr_impl<4, 1>(
+    const device bfloat*, const device int8_t*, const device float*,
+    device bfloat*, constant int32_t&, uint2, uint, uint);
 
 // GPU argmax over vocab_size = 16384 for each row m in [0..M)
 // Grid: (M, 1, 1), TG: (256, 1, 1) — 8 simdgroups

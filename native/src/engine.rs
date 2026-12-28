@@ -58,6 +58,15 @@ struct DecQkvParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct DecGemvParams {
+    m: i32,
+    k: i32,
+    n: i32,
+    _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct DecAttnParams {
     m: i32,
     kv_len: i32,
@@ -151,7 +160,7 @@ struct AllPipes {
     w8a8_dksk_32x32_k2: Pipe,
     w8a8_64x32_bi: Pipe,
     w8a8_dksk_32x32_k4_bi: Pipe,
-    w8a16_64x32_bi_r1: Pipe,
+    w8a16_64x64_bi_r1: Pipe,
     w8a16_dksk_32x32_k4_bi_r1: Pipe,
     qkv_norm_rope: Pipe,
     flash_q16_k64: Pipe,
@@ -160,7 +169,7 @@ struct AllPipes {
     flash_tiled: Pipe,
     oproj_sk_16x32_k8: Pipe,
     oproj_sk_32x32_k4: Pipe,
-    oproj_coop_64x32: Pipe,
+    oproj_coop_64x64: Pipe,
     glu_dwconv: Pipe,
 
     // Metal 4 optional pipelines (None on M32 fallback)
@@ -181,6 +190,7 @@ struct AllPipes {
     dec_nax_32x64: Pipe,
     dec_embed_i8: Pipe,
     dec_rmsnorm_1024: Pipe,
+    dec_rmsnorm_1024_gather: Pipe,
     dec_cross_kv_split: Pipe,
     dec_qkv_norm_rope_cache: Pipe,
     dec_cq_norm_transpose: Pipe,
@@ -189,6 +199,10 @@ struct AllPipes {
     dec_gemv_rmsnorm_v16: Pipe,
     dec_gemv_rmsnorm_swiglu_v16: Pipe,
     dec_gemv_res_v16: Pipe,
+    dec_rmsnorm_1024_v16: Pipe,
+    dec_gemv_mr4_r2: Pipe,
+    dec_gemv_res_mr4_r2: Pipe,
+    dec_gemv_swiglu_mr4_r1: Pipe,
     dec_argmax_16384: Pipe,
 }
 
@@ -246,6 +260,7 @@ impl Clip {
 pub struct CohereMetalEngine {
     pending: Vec<Clip>,
     profile: Option<Profile>,
+    pending_prompts: Vec<(usize, usize)>,
     gpu: Gpu,
     weights: PackedWeights,
     _residency: ResidencySet,
@@ -327,7 +342,7 @@ impl CohereMetalEngine {
             w8a8_dksk_32x32_k2: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2", &[])?,
             w8a8_64x32_bi: enc_lib.pipeline("nax_w8a8_64x32_bi", &[])?,
             w8a8_dksk_32x32_k4_bi: enc_lib.pipeline("nax_w8a8_dksk_32x32_k4_bi", &[])?,
-            w8a16_64x32_bi_r1: enc_lib.pipeline("nax_w8a16_64x32_bi_r1", &[])?,
+            w8a16_64x64_bi_r1: enc_lib.pipeline("nax_w8a16_64x64_bi_r1", &[])?,
             w8a16_dksk_32x32_k4_bi_r1: enc_lib.pipeline("nax_w8a16_dksk_32x32_k4_bi_r1", &[])?,
             qkv_norm_rope: enc_lib.pipeline("qkv_norm_rope_h8_d160", &[])?,
             flash_q16_k64: enc_lib.pipeline("nax_flash_d160_q16_k64", &[])?,
@@ -336,7 +351,7 @@ impl CohereMetalEngine {
             flash_tiled: enc_lib.pipeline("nax_flash_d160_tiled", &[])?,
             oproj_sk_16x32_k8: enc_lib.pipeline("nax_oproj_sk_16x32_k8", &[])?,
             oproj_sk_32x32_k4: enc_lib.pipeline("nax_oproj_sk_32x32_k4", &[])?,
-            oproj_coop_64x32: enc_lib.pipeline("nax_oproj_coop_64x32", &[])?,
+            oproj_coop_64x64: enc_lib.pipeline("nax_oproj_coop_64x64", &[])?,
             glu_dwconv: enc_lib.pipeline("glu_dwconv1d_k9_bn_silu", &[])?,
             w8a8_dksk_32x16_k4_bi: enc_lib.pipeline("nax_w8a8_dksk_32x16_k4_bi", &[]).ok(),
             w8a16_dksk_32x16_k4_bi_r1: enc_lib.pipeline("nax_w8a16_dksk_32x16_k4_bi_r1", &[]).ok(),
@@ -354,6 +369,7 @@ impl CohereMetalEngine {
             dec_nax_32x64: dec_lib.pipeline("dec_nax_i8_32x64", &[])?,
             dec_embed_i8: dec_lib.pipeline("dec_embed_i8", &[])?,
             dec_rmsnorm_1024: dec_lib.pipeline("dec_rmsnorm_1024", &[])?,
+            dec_rmsnorm_1024_gather: dec_lib.pipeline("dec_rmsnorm_1024_gather", &[])?,
             dec_cross_kv_split: dec_lib.pipeline("dec_cross_kv_split", &[])?,
             dec_qkv_norm_rope_cache: dec_lib.pipeline("dec_qkv_norm_rope_cache", &[])?,
             dec_cq_norm_transpose: dec_lib.pipeline("dec_cq_norm_transpose", &[])?,
@@ -362,6 +378,10 @@ impl CohereMetalEngine {
             dec_gemv_rmsnorm_v16: dec_lib.pipeline("dec_gemv_rmsnorm_v16", &[])?,
             dec_gemv_rmsnorm_swiglu_v16: dec_lib.pipeline("dec_gemv_rmsnorm_swiglu_v16", &[])?,
             dec_gemv_res_v16: dec_lib.pipeline("dec_gemv_res_v16", &[])?,
+            dec_rmsnorm_1024_v16: dec_lib.pipeline("dec_rmsnorm_1024_v16", &[])?,
+            dec_gemv_mr4_r2: dec_lib.pipeline("dec_gemv_mr4_r2", &[])?,
+            dec_gemv_res_mr4_r2: dec_lib.pipeline("dec_gemv_res_mr4_r2", &[])?,
+            dec_gemv_swiglu_mr4_r1: dec_lib.pipeline("dec_gemv_swiglu_mr4_r1", &[])?,
             dec_argmax_16384: dec_lib.pipeline("dec_argmax_16384", &[])?,
         };
 
@@ -552,6 +572,7 @@ impl CohereMetalEngine {
             profile: (std::env::var_os("ASR_PROFILE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
             .then(Profile::default),
+            pending_prompts: Vec::with_capacity(WIDTH),
             gpu,
             weights,
             _residency: residency,
@@ -647,14 +668,18 @@ impl CohereMetalEngine {
             return Ok(());
         }
         let prompt = self.tokenizer.prompt_tokens("en", false)?;
-        let m = prompt.len();
-        anyhow::ensure!(m <= PROMPT_STRIDE, "prompt too long");
+        let plen = prompt.len();
+        anyhow::ensure!(plen <= PROMPT_STRIDE, "prompt too long");
         if self.queued.is_empty() {
-            self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(&prompt);
+            let dst = self.dec_ids.as_mut_slice::<u32>(WIDTH);
+            let max_b = WIDTH / plen;
+            for c in 0..max_b {
+                dst[c * plen..(c + 1) * plen].copy_from_slice(&prompt);
+            }
         }
         let mut cb = self.gpu.begin_cb(false)?;
         // One command buffer owns the shared scratch until all clips have
-        // populated their individual cross-attention caches and prompt IDs.
+        // populated their individual cross-attention caches.
         let mut layout = FrameLayout::default();
         for (span, clip) in layout.spans.iter_mut().zip(&self.pending) {
             self.encode_subsampler(&mut cb, clip)?;
@@ -667,7 +692,7 @@ impl CohereMetalEngine {
         }
         for clip in &self.pending {
             self.encode_post_encoder(&mut cb, clip)?;
-            self.matrix_step(&mut cb, m, 0, clip.frames, clip.slot, &[[0; 2]; WIDTH], 0)?;
+            self.pending_prompts.push((clip.slot, clip.frames));
         }
         self.queued.push(cb.commit()?);
         self.pending.clear();
@@ -676,20 +701,43 @@ impl CohereMetalEngine {
 
     pub fn prompts(&mut self, first: &mut [u32]) -> Result<()> {
         self.flush_encoder()?;
+        let plen = self.tokenizer.prompt_tokens("en", false)?.len();
+        let mut prompt_out_map: Vec<usize> = Vec::new();
+        if !self.pending_prompts.is_empty() {
+            let chunk_b = WIDTH / plen; // 128 / 6 = 21 clips per prompt batch (126 rows)
+            let total_prompts = self.pending_prompts.len();
+            prompt_out_map.reserve(total_prompts);
+            let mut idx = 0;
+            while idx < total_prompts {
+                let b = chunk_b.min(total_prompts - idx);
+                let mut rows = [[0u32; 2]; WIDTH];
+                for i in 0..b {
+                    let (slot, frames) = self.pending_prompts[idx + i];
+                    rows[i] = [slot as u32, frames as u32];
+                    prompt_out_map.push(slot);
+                }
+                let mut cb = self.gpu.begin_cb(false)?;
+                self.prompt_batch_step(&mut cb, b, plen, &rows, idx)?;
+                self.queued.push(cb.commit()?);
+                idx += b;
+            }
+            self.pending_prompts.clear();
+        }
         for command in self.queued.drain(..) {
             let ms = command.wait()?;
             if let Some(profile) = self.profile.as_mut() {
                 profile.encoder_and_prompt_ms += ms;
             }
         }
-        let m = self.tokenizer.prompt_tokens("en", false)?.len();
         anyhow::ensure!(
-            first.len() <= self.slots && m <= PROMPT_STRIDE,
+            first.len() <= self.slots && plen <= PROMPT_STRIDE,
             "prompt capacity"
         );
         let ids = self.dec_out_ids.as_slice::<u32>(OUTPUT_IDS);
-        for (i, v) in first.iter_mut().enumerate() {
-            *v = ids[i * PROMPT_STRIDE + m - 1];
+        for (idx, &slot) in prompt_out_map.iter().enumerate() {
+            if slot < first.len() {
+                first[slot] = ids[idx];
+            }
         }
         Ok(())
     }
@@ -1110,7 +1158,7 @@ impl CohereMetalEngine {
                 enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
             }
         } else {
-            enc.set_pipeline(&self.pipes.oproj_coop_64x32);
+            enc.set_pipeline(&self.pipes.oproj_coop_64x64);
             let tiles_m = (t_len as u32).div_ceil(64);
             enc.set_buf(0, &self.o_buf, 0)?;
             enc.set_buf(1, w, l.o_w)?;
@@ -1119,7 +1167,7 @@ impl CohereMetalEngine {
             enc.set_buf(4, &self.x_b, 0)?;
             enc.set_buf(5, &self.x_a, 0)?;
             enc.set_bytes(6, &m)?;
-            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 64), 1, 1), (128, 1, 1));
         }
 
         enc.set_pipeline(&self.pipes.rmsnorm_quant_i8);
@@ -1206,7 +1254,7 @@ impl CohereMetalEngine {
             _pad: 0,
         };
         if t_len > SHORT_FRAMES {
-            enc.set_pipeline(&self.pipes.w8a16_64x32_bi_r1);
+            enc.set_pipeline(&self.pipes.w8a16_64x64_bi_r1);
             let tiles_m = (t_len as u32).div_ceil(64);
             enc.set_buf(0, &self.o_buf, 0)?;
             enc.set_buf(1, w, l.pw2_w)?;
@@ -1216,7 +1264,7 @@ impl CohereMetalEngine {
             enc.set_buf(5, &self.x_a, 0)?;
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_pw2)?;
-            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 64), 1, 1), (128, 1, 1));
         } else if t_len <= 128
             && let Some(p32x16) = self.pipes.w8a16_dksk_32x16_k4_bi_r1.as_ref()
         {
@@ -1258,6 +1306,205 @@ impl CohereMetalEngine {
             &self.x_b,
             &self.x_a,
         )?;
+        Ok(())
+    }
+
+    // Batched 6-token prompt prefill across B clips using existing WIDTH=128 buffers.
+    // Writes each clip's first predicted token ID to dec_out_ids[slot].
+    fn prompt_batch_step(
+        &self,
+        cb: &mut CmdEncoder,
+        b: usize,
+        plen: usize,
+        rows: &Rows,
+        out_base: usize,
+    ) -> Result<()> {
+        let m = b * plen;
+        let w = &self.weights.buf;
+        let m_i32 = m as i32;
+        let b_i32 = b as i32;
+        let tiles_m = (m as u32).div_ceil(32);
+        let tiles_b = (b as u32).div_ceil(32);
+
+        cb.set_pipeline(&self.pipes.dec_embed_i8);
+        cb.set_buf(0, &self.dec_ids, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dec_x_a, 0)?;
+        cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+        for l in 0..DEC_LAYERS {
+            let dl = &self.dec_layers[l];
+            let (xa, xb) = if l % 2 == 0 {
+                (&self.dec_x_a, &self.dec_x_b)
+            } else {
+                (&self.dec_x_b, &self.dec_x_a)
+            };
+
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.in_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            let p_qkv = LinParams { m: m_i32, k: 1024, n: 2048, _pad: 0 };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.qkv_wq)?;
+            cb.set_buf(2, w, dl.qkv_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &p_qkv)?;
+            cb.dispatch((tiles_m * (2048 / 32), 1, 1), (128, 1, 1));
+
+            let pq = DecQkvParams {
+                m: m_i32,
+                offset: plen as i32,
+                max_kv: MAX_KV as i32,
+                batched: 2,
+            };
+            cb.set_pipeline(&self.pipes.dec_qkv_norm_rope_cache);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.sq_norm_w)?;
+            cb.set_buf(2, w, dl.sk_norm_w)?;
+            cb.set_buf(3, w, self.dec_rope_inv_freq)?;
+            cb.set_buf(4, &self.dec_q, 0)?;
+            cb.set_buf(5, &self.sk_bufs[l], 0)?;
+            cb.set_buf(6, &self.sv_bufs[l], 0)?;
+            cb.set_bytes(7, &pq)?;
+            cb.set_bytes(8, rows)?;
+            cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+
+            let pa_self = DecAttnParams {
+                m: m_i32,
+                kv_len: -2,
+                offset: plen as i32,
+                kv_stride: MAX_KV as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.sk_bufs[l], 0)?;
+            cb.set_buf(2, &self.sv_bufs[l], 0)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_self)?;
+            cb.set_bytes(5, rows)?;
+            cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            let p_1024 = LinParams { m: m_i32, k: 1024, n: 1024, _pad: 0 };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.so_wq)?;
+            cb.set_buf(2, w, dl.so_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xb, 0)?;
+            cb.set_buf(1, w, dl.post_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_nax_32x32);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.cq_wq)?;
+            cb.set_buf(2, w, dl.cq_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_cq_norm_transpose);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.cq_norm_w)?;
+            cb.set_buf(2, &self.dec_q, 0)?;
+            cb.set_bytes(3, &m_i32)?;
+            cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+
+            let pa_cross = DecAttnParams {
+                m: m_i32,
+                kv_len: -2,
+                offset: -(plen as i32),
+                kv_stride: l as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.ck_buf, 0)?;
+            cb.set_buf(2, &self.cv_buf, 0)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_cross)?;
+            cb.set_bytes(5, rows)?;
+            cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.co_wq)?;
+            cb.set_buf(2, w, dl.co_s)?;
+            cb.set_buf(3, xb, 0)?;
+            cb.set_buf(4, xa, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.fin_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            let p_gu = LinParams { m: m_i32, k: 1024, n: 6144, _pad: 0 };
+            cb.set_pipeline(&self.pipes.dec_nax_32x64);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.gu_wq)?;
+            cb.set_buf(2, w, dl.gu_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_gu, 0)?;
+            cb.set_bytes(5, &p_gu)?;
+            cb.dispatch((tiles_m * (6144 / 64), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_swiglu_3072);
+            cb.set_buf(0, &self.dec_gu, 0)?;
+            cb.set_buf(1, &self.dec_mid, 0)?;
+            cb.dispatch((768 / 64, m as u32, 1), (64, 1, 1));
+
+            let p_dn = LinParams { m: m_i32, k: 3072, n: 1024, _pad: 0 };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_mid, 0)?;
+            cb.set_buf(1, w, dl.dn_wq)?;
+            cb.set_buf(2, w, dl.dn_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &p_dn)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+        }
+
+        // Gather + RMSNorm ONLY the last prompt row of each clip!
+        let plen_i32 = plen as i32;
+        cb.set_pipeline(&self.pipes.dec_rmsnorm_1024_gather);
+        cb.set_buf(0, &self.dec_x_a, 0)?;
+        cb.set_buf(1, w, self.dec_norm_w)?;
+        cb.set_buf(2, &self.dec_h, 0)?;
+        cb.set_bytes(3, &plen_i32)?;
+        cb.dispatch((b as u32, 1, 1), (128, 1, 1));
+
+        let p_lm = LinParams { m: b_i32, k: 1024, n: VOCAB_SIZE as i32, _pad: 0 };
+        cb.set_pipeline(&self.pipes.dec_nax_32x64);
+        cb.set_buf(0, &self.dec_h, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dummy, 0)?;
+        cb.set_buf(4, &self.dec_logits, 0)?;
+        cb.set_bytes(5, &p_lm)?;
+        cb.dispatch((tiles_b * (VOCAB_SIZE as u32 / 64), 1, 1), (128, 1, 1));
+
+        // Write contiguous IDs to dec_out_ids[rows[0].x .. rows[0].x + b]
+        // (caller assigns contiguous slots 0..slots).
+        // When b == 1 or flush_encoder pushes arbitrary slots, use a tiny offset:
+        // rows[0].x is always the first slot of this contiguous group!
+        cb.set_pipeline(&self.pipes.dec_argmax_16384);
+        cb.set_buf(0, &self.dec_logits, 0)?;
+        cb.set_buf(1, &self.dec_out_ids, (out_base as u64) * 4)?;
+        cb.dispatch((b as u32, 1, 1), (256, 1, 1));
         Ok(())
     }
 
@@ -1497,6 +1744,68 @@ impl CohereMetalEngine {
 
         Ok(())
     }
+    fn vector_step_mr_gemv(
+        &self,
+        cb: &mut CmdEncoder,
+        m: usize,
+        k: usize,
+        n: usize,
+        x: &Buf,
+        wq_off: u64,
+        sw_off: u64,
+        res: Option<&Buf>,
+        y: &Buf,
+    ) -> Result<()> {
+        let w = &self.weights.buf;
+        let pipe = if res.is_some() {
+            &self.pipes.dec_gemv_res_mr4_r2
+        } else {
+            &self.pipes.dec_gemv_mr4_r2
+        };
+        let p = DecGemvParams {
+            m: m as i32,
+            k: k as i32,
+            n: n as i32,
+            _pad: 0,
+        };
+        cb.set_pipeline(pipe);
+        cb.set_buf(0, x, 0)?;
+        cb.set_buf(1, w, wq_off)?;
+        cb.set_buf(2, w, sw_off)?;
+        cb.set_buf(3, res.unwrap_or(&self.dummy), 0)?;
+        cb.set_buf(4, y, 0)?;
+        cb.set_bytes(5, &p)?;
+        cb.dispatch(
+            ((m as u32).div_ceil(4), (n as u32).div_ceil(8 * 2), 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
+    fn vector_step_mr_swiglu(
+        &self,
+        cb: &mut CmdEncoder,
+        m: usize,
+        x: &Buf,
+        wq_off: u64,
+        sw_off: u64,
+        y: &Buf,
+    ) -> Result<()> {
+        let w = &self.weights.buf;
+        let m_i32 = m as i32;
+        cb.set_pipeline(&self.pipes.dec_gemv_swiglu_mr4_r1);
+        cb.set_buf(0, x, 0)?;
+        cb.set_buf(1, w, wq_off)?;
+        cb.set_buf(2, w, sw_off)?;
+        cb.set_buf(3, y, 0)?;
+        cb.set_bytes(4, &m_i32)?;
+        cb.dispatch(
+            ((m as u32).div_ceil(4), 3072u32.div_ceil(8), 1),
+            (256, 1, 1),
+        );
+        Ok(())
+    }
+
     fn vector_step(
         &self,
         cb: &mut CmdEncoder,
@@ -1507,6 +1816,12 @@ impl CohereMetalEngine {
     ) -> Result<()> {
         let w = &self.weights.buf;
         let one_i32 = m as i32;
+        // Measured Issue #2 crossover: fused single-row wins at narrow active widths
+        // (M < 16); split RMSNorm + zero-TG-memory BR=4/RPS=2 wins at wide widths (M >= 16).
+        let use_mr = m >= 16;
+        let split_all = use_mr;
+        let split_lm = use_mr;
+        let mr_res = use_mr;
 
         cb.set_pipeline(&self.pipes.dec_embed_i8);
         if step == 0 {
@@ -1527,16 +1842,25 @@ impl CohereMetalEngine {
                 (&self.dec_x_b, &self.dec_x_a)
             };
 
-            // Self-attn: fused rmsnorm + QKV GEMV (int4, 32 rows/TG) -> norm+rope+cache -> causal attn -> so GEMV+res (xa -> xb)
-            let n_2048 = 2048i32;
-            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
-            cb.set_buf(0, xa, 0)?;
-            cb.set_buf(1, w, dl.in_norm_w)?;
-            cb.set_buf(2, w, dl.qkv_wq)?;
-            cb.set_buf(3, w, dl.qkv_s)?;
-            cb.set_buf(4, &self.dec_qkv, 0)?;
-            cb.set_bytes(5, &n_2048)?;
-            cb.dispatch((2048 / 32, m as u32, 1), (256, 1, 1));
+            // Self-attn: RMSNorm + QKV GEMV
+            if split_all {
+                cb.set_pipeline(&self.pipes.dec_rmsnorm_1024_v16);
+                cb.set_buf(0, xa, 0)?;
+                cb.set_buf(1, w, dl.in_norm_w)?;
+                cb.set_buf(2, &self.dec_h, 0)?;
+                cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+                self.vector_step_mr_gemv(cb, m, 1024, 2048, &self.dec_h, dl.qkv_wq, dl.qkv_s, None, &self.dec_qkv)?;
+            } else {
+                let n_2048 = 2048i32;
+                cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+                cb.set_buf(0, xa, 0)?;
+                cb.set_buf(1, w, dl.in_norm_w)?;
+                cb.set_buf(2, w, dl.qkv_wq)?;
+                cb.set_buf(3, w, dl.qkv_s)?;
+                cb.set_buf(4, &self.dec_qkv, 0)?;
+                cb.set_bytes(5, &n_2048)?;
+                cb.dispatch((m as u32, 2048 / 32, 1), (256, 1, 1));
+            }
 
             let pq = DecQkvParams {
                 m: m as i32,
@@ -1572,25 +1896,38 @@ impl CohereMetalEngine {
             cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
 
             let k_1024 = 1024i32;
-            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
-            cb.set_buf(0, &self.dec_att, 0)?;
-            cb.set_buf(1, w, dl.so_wq)?;
-            cb.set_buf(2, w, dl.so_s)?;
-            cb.set_buf(3, xa, 0)?;
-            cb.set_buf(4, xb, 0)?;
-            cb.set_bytes(5, &k_1024)?;
-            cb.dispatch((1024 / 32, m as u32, 1), (256, 1, 1));
+            if mr_res {
+                self.vector_step_mr_gemv(cb, m, 1024, 1024, &self.dec_att, dl.so_wq, dl.so_s, Some(xa), xb)?;
+            } else {
+                cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+                cb.set_buf(0, &self.dec_att, 0)?;
+                cb.set_buf(1, w, dl.so_wq)?;
+                cb.set_buf(2, w, dl.so_s)?;
+                cb.set_buf(3, xa, 0)?;
+                cb.set_buf(4, xb, 0)?;
+                cb.set_bytes(5, &k_1024)?;
+                cb.dispatch((m as u32, 1024 / 32, 1), (256, 1, 1));
+            }
 
-            // Cross-attn: fused rmsnorm + CQ GEMV -> norm+transpose -> cross attn -> co GEMV+res (xb -> xa)
-            let n_1024 = 1024i32;
-            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
-            cb.set_buf(0, xb, 0)?;
-            cb.set_buf(1, w, dl.post_norm_w)?;
-            cb.set_buf(2, w, dl.cq_wq)?;
-            cb.set_buf(3, w, dl.cq_s)?;
-            cb.set_buf(4, &self.dec_qkv, 0)?;
-            cb.set_bytes(5, &n_1024)?;
-            cb.dispatch((1024 / 32, m as u32, 1), (256, 1, 1));
+            // Cross-attn: RMSNorm + CQ GEMV
+            if split_all {
+                cb.set_pipeline(&self.pipes.dec_rmsnorm_1024_v16);
+                cb.set_buf(0, xb, 0)?;
+                cb.set_buf(1, w, dl.post_norm_w)?;
+                cb.set_buf(2, &self.dec_h, 0)?;
+                cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+                self.vector_step_mr_gemv(cb, m, 1024, 1024, &self.dec_h, dl.cq_wq, dl.cq_s, None, &self.dec_qkv)?;
+            } else {
+                let n_1024 = 1024i32;
+                cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+                cb.set_buf(0, xb, 0)?;
+                cb.set_buf(1, w, dl.post_norm_w)?;
+                cb.set_buf(2, w, dl.cq_wq)?;
+                cb.set_buf(3, w, dl.cq_s)?;
+                cb.set_buf(4, &self.dec_qkv, 0)?;
+                cb.set_bytes(5, &n_1024)?;
+                cb.dispatch((m as u32, 1024 / 32, 1), (256, 1, 1));
+            }
 
             cb.set_pipeline(&self.pipes.dec_cq_norm_transpose);
             cb.set_buf(0, &self.dec_qkv, 0)?;
@@ -1614,45 +1951,71 @@ impl CohereMetalEngine {
             cb.set_bytes(5, rows)?;
             cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
 
-            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
-            cb.set_buf(0, &self.dec_att, 0)?;
-            cb.set_buf(1, w, dl.co_wq)?;
-            cb.set_buf(2, w, dl.co_s)?;
-            cb.set_buf(3, xb, 0)?;
-            cb.set_buf(4, xa, 0)?;
-            cb.set_bytes(5, &k_1024)?;
-            cb.dispatch((1024 / 32, m as u32, 1), (256, 1, 1));
+            if mr_res {
+                self.vector_step_mr_gemv(cb, m, 1024, 1024, &self.dec_att, dl.co_wq, dl.co_s, Some(xb), xa)?;
+            } else {
+                cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+                cb.set_buf(0, &self.dec_att, 0)?;
+                cb.set_buf(1, w, dl.co_wq)?;
+                cb.set_buf(2, w, dl.co_s)?;
+                cb.set_buf(3, xb, 0)?;
+                cb.set_buf(4, xa, 0)?;
+                cb.set_bytes(5, &k_1024)?;
+                cb.dispatch((m as u32, 1024 / 32, 1), (256, 1, 1));
+            }
 
-            // MLP: fused rmsnorm + SwiGLU GEMV (16 rows/TG) -> down GEMV+res (xa -> xb)
-            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_swiglu_v16);
-            cb.set_buf(0, xa, 0)?;
-            cb.set_buf(1, w, dl.fin_norm_w)?;
-            cb.set_buf(2, w, dl.gu_wq)?;
-            cb.set_buf(3, w, dl.gu_s)?;
-            cb.set_buf(4, &self.dec_mid, 0)?;
-            cb.dispatch((3072 / 16, m as u32, 1), (256, 1, 1));
+            // MLP: RMSNorm + SwiGLU GEMV
+            if split_all {
+                cb.set_pipeline(&self.pipes.dec_rmsnorm_1024_v16);
+                cb.set_buf(0, xa, 0)?;
+                cb.set_buf(1, w, dl.fin_norm_w)?;
+                cb.set_buf(2, &self.dec_h, 0)?;
+                cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+                self.vector_step_mr_swiglu(cb, m, &self.dec_h, dl.gu_wq, dl.gu_s, &self.dec_mid)?;
+            } else {
+                cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_swiglu_v16);
+                cb.set_buf(0, xa, 0)?;
+                cb.set_buf(1, w, dl.fin_norm_w)?;
+                cb.set_buf(2, w, dl.gu_wq)?;
+                cb.set_buf(3, w, dl.gu_s)?;
+                cb.set_buf(4, &self.dec_mid, 0)?;
+                cb.dispatch((m as u32, 3072 / 16, 1), (256, 1, 1));
+            }
 
-            let k_3072 = 3072i32;
-            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
-            cb.set_buf(0, &self.dec_mid, 0)?;
-            cb.set_buf(1, w, dl.dn_wq)?;
-            cb.set_buf(2, w, dl.dn_s)?;
-            cb.set_buf(3, xa, 0)?;
-            cb.set_buf(4, xb, 0)?;
-            cb.set_bytes(5, &k_3072)?;
-            cb.dispatch((1024 / 32, m as u32, 1), (256, 1, 1));
+            if mr_res {
+                self.vector_step_mr_gemv(cb, m, 3072, 1024, &self.dec_mid, dl.dn_wq, dl.dn_s, Some(xa), xb)?;
+            } else {
+                let k_3072 = 3072i32;
+                cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+                cb.set_buf(0, &self.dec_mid, 0)?;
+                cb.set_buf(1, w, dl.dn_wq)?;
+                cb.set_buf(2, w, dl.dn_s)?;
+                cb.set_buf(3, xa, 0)?;
+                cb.set_buf(4, xb, 0)?;
+                cb.set_bytes(5, &k_3072)?;
+                cb.dispatch((m as u32, 1024 / 32, 1), (256, 1, 1));
+            }
         }
 
         // Final RMSNorm + LM Head GEMV + Argmax
-        let n_vocab = VOCAB_SIZE as i32;
-        cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
-        cb.set_buf(0, &self.dec_x_a, 0)?;
-        cb.set_buf(1, w, self.dec_norm_w)?;
-        cb.set_buf(2, w, self.dec_embed_wq)?;
-        cb.set_buf(3, w, self.dec_embed_s)?;
-        cb.set_buf(4, &self.dec_logits, 0)?;
-        cb.set_bytes(5, &n_vocab)?;
-        cb.dispatch((VOCAB_SIZE as u32 / 32, m as u32, 1), (256, 1, 1));
+        if split_lm {
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024_v16);
+            cb.set_buf(0, &self.dec_x_a, 0)?;
+            cb.set_buf(1, w, self.dec_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+            self.vector_step_mr_gemv(cb, m, 1024, VOCAB_SIZE, &self.dec_h, self.dec_embed_wq, self.dec_embed_s, None, &self.dec_logits)?;
+        } else {
+            let n_vocab = VOCAB_SIZE as i32;
+            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+            cb.set_buf(0, &self.dec_x_a, 0)?;
+            cb.set_buf(1, w, self.dec_norm_w)?;
+            cb.set_buf(2, w, self.dec_embed_wq)?;
+            cb.set_buf(3, w, self.dec_embed_s)?;
+            cb.set_buf(4, &self.dec_logits, 0)?;
+            cb.set_bytes(5, &n_vocab)?;
+            cb.dispatch((m as u32, VOCAB_SIZE as u32 / 32, 1), (256, 1, 1));
+        }
 
         cb.set_pipeline(&self.pipes.dec_argmax_16384);
         cb.set_buf(0, &self.dec_logits, 0)?;

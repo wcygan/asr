@@ -242,8 +242,17 @@ kernel void nax_lin_dynk_impl(
     const int N = p.N;
 
     const int tiles_m = (M + TSM - 1) / TSM;
-    const int tile_m = int(tgp) % tiles_m;
-    const int tile_n = int(tgp) / tiles_m;
+    const int tiles_n = (N + TSN - 1) / TSN;
+    // 2D swizzled tile order (GROUP=4) improves L2 reuse of A across N tiles
+    // without changing any arithmetic inside a tile.
+    constexpr int SWZ_G = 4;
+    const int grp_size = SWZ_G * tiles_n;
+    const int grp = int(tgp) / grp_size;
+    const int first_m = grp * SWZ_G;
+    const int gm = min(SWZ_G, tiles_m - first_m);
+    const int local = int(tgp) % grp_size;
+    const int tile_m = first_m + (local % gm);
+    const int tile_n = local / gm;
 
     // Let the bounded tensor store handle a partial tile without
     // writing rows owned by the preceding threadgroup.
@@ -480,7 +489,12 @@ kernel void nax_lin_splitk_impl<int8_t, int32_t, 32, 32, 128, 4, true, true, fal
     const device int8_t*, const device int8_t*, const device float*, const device float*,
     const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint, uint);
 
-// 5) W8A16 conv_pw2 (bias + 1.0 residual): 64x32 dynk (M>96), 32x32 BK=128 KS=4 (M<=96)
+// 5) W8A16 conv_pw2 (bias + 1.0 residual): 64x64 dynk (M>256), 64x32 dynk (M>96), 32x32 BK=128 KS=4 (M<=96)
+template [[host_name("nax_w8a16_64x64_bi_r1")]]
+kernel void nax_lin_dynk_impl<bfloat, float, 64, 64, false, true, true, false>(
+    const device bfloat*, const device int8_t*, const device float*, const device float*,
+    const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint);
+
 template [[host_name("nax_w8a16_64x32_bi_r1")]]
 kernel void nax_lin_dynk_impl<bfloat, float, 64, 32, false, true, true, false>(
     const device bfloat*, const device int8_t*, const device float*, const device float*,
@@ -1232,6 +1246,88 @@ template [[host_name("nax_oproj_sk_32x16_k4")]]
 kernel void nax_oproj_sk_impl<32, 16, 4>(
     const device bfloat*, const device int8_t*, const device float*,
     const device bfloat*, const device bfloat*, device bfloat*, constant int32_t&, uint, uint);
+
+kernel void nax_oproj_coop_64x64(
+    const device bfloat* Y_IN [[buffer(0)]],
+    const device int8_t* B [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    const device bfloat* BIAS [[buffer(3)]],
+    const device bfloat* RES [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant int32_t& M [[buffer(6)]],
+    uint tgp [[threadgroup_position_in_grid]])
+{
+    constexpr int H = 8;
+    constexpr int DH = 160;
+    constexpr int TSM = 64;
+    constexpr int TSN = 64;
+    constexpr int N = 1280;
+    constexpr int K = 1280;
+
+    const int tiles_m = (M + TSM - 1) / TSM;
+    const int tiles_n = (N + TSN - 1) / TSN;
+    constexpr int SWZ_G = 4;
+    const int grp_size = SWZ_G * tiles_n;
+    const int grp = int(tgp) / grp_size;
+    const int first_m = grp * SWZ_G;
+    const int gm = min(SWZ_G, tiles_m - first_m);
+    const int local = int(tgp) % grp_size;
+    const int tile_m = first_m + (local % gm);
+    const int tile_n = local / gm;
+
+    const int m_off = tile_m * TSM;
+    const int rows = min(TSM, M - m_off);
+    const int n_off = tile_n * TSN;
+
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    using a_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+    using b_t_ = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
+    using y_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TSM, TSN, metal::dynamic_extent, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+
+    a_t_ tA0((device bfloat*)(Y_IN + int64_t(m_off) * DH), extents_t(DH, rows), strides_t{1, DH});
+    b_t_ tB0((device int8_t*)(B + int64_t(n_off) * K), extents_t(DH, TSN), strides_t{1, K});
+    auto Dacc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] = 0.0f;
+
+    const bool full_m = (rows == TSM);
+    #pragma unroll
+    for (int h = 0; h < H; ++h) {
+        a_t_ tAh((device bfloat*)(Y_IN + (int64_t(h) * M + m_off) * DH), extents_t(DH, rows), strides_t{1, DH});
+        b_t_ tBh((device int8_t*)(B + int64_t(n_off) * K + int64_t(h) * DH), extents_t(DH, TSN), strides_t{1, K});
+        if (full_m) {
+            auto a = tAh.template slice<metal::dynamic_extent, TSM>(0, 0);
+            auto b = tBh.template slice<metal::dynamic_extent, TSN>(0, 0);
+            op.run(a, b, Dacc);
+        } else {
+            op.run(tAh, tBh, Dacc);
+        }
+    }
+
+    auto Dout = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), bfloat>();
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) {
+        auto idx = Dacc.get_multidimensional_index(i);
+        int c = idx[0];
+        int r = idx[1];
+        float d = float(Dacc[i]) * SW[n_off + c] + float(BIAS[n_off + c]);
+        if (r < rows) d = float(RES[int64_t(m_off + r) * N + n_off + c]) + float(static_cast<bfloat>(d));
+        Dout[i] = static_cast<bfloat>(d);
+    }
+    y_t_ tY(Y + int64_t(m_off) * N + n_off, extents_t(TSN, rows), strides_t{1, N});
+    if (full_m) {
+        auto d = tY.template slice<TSN, TSM>(0, 0);
+        Dout.store(d);
+    } else {
+        Dout.store(tY);
+    }
+}
 
 kernel void nax_oproj_coop_64x32(
     const device bfloat* Y_IN [[buffer(0)]],
