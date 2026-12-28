@@ -7,6 +7,13 @@ Pass the whole collection to one invocation so clips from different files can
 share a GPU batch. Inputs stay untouched. No network, temporary WAVs, model
 server or Python interpreter is needed during transcription.
 
+**M5 Max benchmark.** With a warm model cache, asr transcribed 2 h 24 min
+of meeting audio in a median **10.67 seconds** (812× real time). Grouping
+up to eight clips in the encoder increased throughput by **11.9%** over the
+previous build. All 336 segments matched byte for byte. The default batch
+uses about 106 MiB more scratch memory. See the
+[benchmark and reproduction steps](#fastconformer-throughput-on-m5-max).
+
 ## Quick start
 
 Use macOS 26 with the macOS 26 SDK, [Blood](https://github.com/anomalyco/blood),
@@ -97,7 +104,7 @@ checkpoint license and use terms with the weights. No weights are distributed he
 ```text
 local files → FFmpeg pipe → Blood segmenter → Accelerate features
                                                   ↓
-JSONL ← Blood ordered output              Metal encoder + prompt per clip
+JSONL ← Blood ordered output              Metal encoder groups → per-clip prompts
             ↑                                     ↓
         EOS and active slots ← token bursts ← shared Metal decoder
 ```
@@ -111,11 +118,12 @@ JSONL ← Blood ordered output              Metal encoder + prompt per clip
 2. **Overlap feature extraction and encoding.** The [frontend](native/src/frontend.rs)
    applies pre-emphasis, a Hann window, 512-point vDSP FFTs, 128 mel filters
    and per-feature normalization. Each clip gets separate feature staging.
-   The [engine](native/src/engine.rs) submits its convolutional subsampler,
-   48 FastConformer layers, cross-attention projections and prompt on one
-   ordered Metal queue. CPU work on the next clip can overlap GPU work.
-   The queue serializes reuse of encoder scratch memory. The host waits for
-   the queued clips at the prompt boundary. Clips never attend to other files.
+   The [engine](native/src/engine.rs) groups up to eight long clips, runs
+   the subsampler separately for each, then runs all 48 FastConformer layers
+   over their combined frames. Each clip gets its own cross-attention cache
+   and prompt. The CPU can prepare the next group while the GPU runs. One
+   ordered Metal queue protects shared scratch memory. The host waits at
+   the prompt boundary.
 3. **Use the M5 GPU.** The [encoder kernels](native/src/shaders/encoder.metal)
    use Metal Performance Primitives tensor operations for large projections,
    select tile sizes by frame count, and fuse normalization or nonlinearities
@@ -157,6 +165,78 @@ The workload comprised two long English meeting recordings in M4A format.
 FFmpeg decoded 138,583,005 mono samples, or 2 h 24 min 21.44 s, yielding 336
 segments. No recordings, transcripts or model weights are included.
 
+### FastConformer throughput on M5 Max
+
+The baseline [c9129f9](https://github.com/wcygan/asr/commit/c9129f9)
+already used the GPU Neural Accelerators through Metal Performance Primitives
+(`mpp::tensor_ops::matmul2d`). The optimization gives each matrix operation
+more independent frames. It uses the same model, quantization, segmentation
+and 128-slot decoder. No Core ML conversion or separate Neural Engine is needed.
+
+* **Pack only valid frames.** Each subsampler writes to its own range in a
+  shared matrix. The dense projections process all rows together without
+  padding to the longest clip. Both feed-forward down projections now use
+  64 × 64 tiles in place of 64 × 32 for long clips. Partial tiles store only
+  their remaining rows. The 32-clip pilot compared groups of 2, 3, 4, 5, 6,
+  8 and 12. Eight had the lowest encoder plus prompt times on that test.
+* **Keep time local.** Each grouped kernel that mixes time steps gets a
+  table of starting frames and lengths. Rotary positions restart at zero.
+  Attention reads only that clip's keys and values. Depthwise convolution
+  treats samples beyond each boundary as zero. Clips of 256 encoder frames
+  or fewer flush the group and run alone to preserve the short kernels'
+  reduction order. The last group can be partially full.
+* **Trade space for reuse.** At eight or more decoder slots, scratch increases
+  by about 106 MiB. The engine can wait for up to eight clips before starting
+  a GPU submission. Use `--batch 1` to process clips individually. This also
+  reduces decoder parallelism.
+
+The table shows medians of four paired runs with a warm model cache. Each
+invocation starts a new process. The first build in each pair alternates.
+GPU times sum Metal command-buffer intervals and include the prompt in the
+encoder column. Wall time includes input decoding, startup and JSONL output.
+
+| Build | Encoder + prompt | Decoder | Wall | Audio seconds per wall second |
+|---|---:|---:|---:|---:|
+| c9129f9 | 8.315 s | 3.138 s | 11.945 s | 725 |
+| Grouped encoder | 6.995 s | 3.146 s | 10.670 s | 812 |
+
+Encoder plus prompt time fell **15.9%** and end-to-end throughput rose
+**11.9%**. Wall times ranged from 11.675 to 12.094 s for c9129f9 and from
+10.605 to 10.698 s with grouping. Every run matched the saved 145,125-byte
+JSONL reference, including paths, sample offsets, text and punctuation.
+The decoder executed the same 31,052 row-steps.
+
+In a separate check, instrumented builds waited after each encoder
+submission and copied the valid BF16 rows after layer 48, before the final
+normalization. All 277,378,560 bytes matched in clip order. This check was
+outside the timing runs. Exact agreement on other audio is unproven.
+
+To repeat, save a copy of the c9129f9 executable, keep identical input paths
+and save its output as `baseline.jsonl` for the same files in the same order.
+
+```sh
+DIGEST=$(shasum -a 256 baseline.jsonl) || exit 1
+ASR_PROFILE=1 python3 bench/compare.py --reference /path/to/asr-c9129f9 \
+  --expect-sha256 "${DIGEST%% *}" --repeat 4 ./recordings/*.m4a
+```
+
+#### Where the time goes
+
+The two feed-forward blocks, attention projections and pointwise convolutions
+use 25 × 1,280² INT8 weights per layer, or 1.97 GB across 48 layers.
+For 108,351 encoder frames the dense work stays near 426 trillion operations
+(counting a multiply and add separately). Grouping reduces the number of
+passes through the stack from 336 to 45. If each pass read every weight once
+from DRAM, that would mean 661 GB versus 88 GB, or 1.08 s versus 0.14 s at
+[614 GB/s](https://support.apple.com/en-ca/148302). This is a traffic estimate.
+Cache reuse, repeated loads, dispatch overhead and arithmetic all affect
+actual times. We did not collect hardware bandwidth counters.
+
+The encoder and prompts still account for roughly 66% of median wall time.
+If the rest stays fixed, halving that stage would bring the workload to
+about 7.17 s (1.49× throughput). This estimate assumes the same overlap
+between CPU and GPU work.
+
 ### Decoder throughput on M5 Max
 
 The current default processes **128 clips per batch** with four dependent
@@ -166,14 +246,14 @@ synchronizations. It also creates more opportunities to reuse the same weights
 from cache. Actual DRAM traffic was not measured.
 
 On the same 336-segment workload, alternating the pinned v0.1.0 executable
-and the new build in three pairs gave the following wall times. All six outputs
+and c9129f9 in three pairs gave the following wall times. All six outputs
 were identical to the original 145,125-byte reference, including the file paths,
 timestamps, text and punctuation.
 
 | Build | Run 1 | Run 2 | Run 3 | Median | Audio seconds per wall second |
 |---|---:|---:|---:|---:|---:|
 | v0.1.0, 32 slots | 12.48 s | 13.22 s | 13.72 s | 13.22 s | 655 |
-| Current, 128 slots | 11.40 s | 11.39 s | 12.34 s | 11.40 s | 760 |
+| c9129f9, 128 slots | 11.40 s | 11.39 s | 12.34 s | 11.40 s | 760 |
 
 That is **1.16× throughput** and **13.8% less elapsed time**. Compare within
 this run series. Other jobs on the GPU and clock speeds change absolute times
@@ -211,14 +291,16 @@ ASR_PROFILE=1 ./asr --batch 128 ./recordings/*.m4a > /dev/null
 python3 bench/compare.py --reference /path/to/asr-v0.1.0 --repeat 3 ./recordings/*.m4a
 ```
 
-Use the original v0.1.0 binary as the reference. The script checks both
+To isolate the decoder improvement, run this comparison from c9129f9.
+Running it from the current build includes encoder changes too.
+The script checks both
 executable hashes before and after the run. Pass `--expect-sha256 DIGEST` to
 also require an independently saved JSONL digest. Keep paths and input order
 identical. A mismatch exits nonzero even if both executables agree.
 
 ### How much faster can the decoder make this workload?
 
-A separate profile on the same two files measured the following. GPU times
+A separate profile of c9129f9 on the same two files measured the following. GPU times
 are command-buffer durations. Each run includes 31,052 executed decoder rows.
 
 | Width | Submissions | Sequential steps | Decoder | Encoder + prompt | Wall |
@@ -309,6 +391,9 @@ by both paths. A human transcript would be needed to measure that.
 `make smoke` requires weights and a GPU. It covers multiple files, exact
 window length, a sub-frame input, quoted and Unicode filenames, empty
 transcripts, malformed media, missing files and alternate batch settings.
+It compares isolated clips with groups across the 256/257-frame cutoff,
+partial groups and file boundaries. Pass a speech file to `bench/smoke.py`
+to repeat this check with real speech instead of silence.
 
 Supply local recordings. Keep one invocation per collection and use the same
 inputs for each comparison. To run a small repeatable example on macOS, use

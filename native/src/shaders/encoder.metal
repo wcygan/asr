@@ -245,9 +245,9 @@ kernel void nax_lin_dynk_impl(
     const int tile_m = int(tgp) % tiles_m;
     const int tile_n = int(tgp) / tiles_m;
 
-    int m_off = tile_m * TSM;
-    if (m_off >= M) return;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+    // Let the bounded tensor store handle a partial tile without
+    // writing rows owned by the preceding threadgroup.
+    const int m_off = tile_m * TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -442,9 +442,9 @@ kernel void nax_lin_splitk_impl<int8_t, int32_t, 32, 32, 128, 2, true, true, fal
     const device int8_t*, const device int8_t*, const device float*, const device float*,
     const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint, uint);
 
-// 2) W8A8 down_proj (bias + 0.5 residual): 64x32 dynk (M>96), 32x32 BK=128 KS=4 (M<=96)
-template [[host_name("nax_w8a8_64x32_bi_rh")]]
-kernel void nax_lin_dynk_impl<int8_t, int32_t, 64, 32, true, true, true, true>(
+// 2) W8A8 down_proj (bias + 0.5 residual): 64x64 dynk (M>256), split-K (M<=256)
+template [[host_name("nax_w8a8_64x64_bi_rh")]]
+kernel void nax_lin_dynk_impl<int8_t, int32_t, 64, 64, true, true, true, true>(
     const device int8_t*, const device int8_t*, const device float*, const device float*,
     const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint);
 
@@ -673,6 +673,9 @@ kernel void nax_lin_dynk_splitk_impl<bfloat, float, 32, 16, 4, false, true, true
 // 5. Fused QKV split + Q/K RMSNorm + RoPE + transpose [1, 8, T, 160]
 // ---------------------------------------------------------------------------
 
+// FrameLayout from engine.rs. clips[0] holds (total frames, longest clip).
+// Each following entry holds (start, length) in the packed time dimension.
+// Reset rotary positions, attention bounds and convolution padding per clip.
 kernel void qkv_norm_rope_h8_d160(
     const device bfloat* QKV [[buffer(0)]],
     const device bfloat* Q_NORM_W [[buffer(1)]],
@@ -681,9 +684,9 @@ kernel void qkv_norm_rope_h8_d160(
     device bfloat* Q_OUT [[buffer(4)]],
     device bfloat* K_OUT [[buffer(5)]],
     device bfloat* V_OUT [[buffer(6)]],
-    constant int32_t& T [[buffer(7)]],
-    uint t [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    constant int2* clips [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint h [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
@@ -698,7 +701,11 @@ kernel void qkv_norm_rope_h8_d160(
     threadgroup float cos_tg[HALF_D];
     threadgroup float sin_tg[HALF_D];
 
-    const float pos = float(t);
+    const int2 span = clips[1 + group.y];
+    if (int(group.x) >= span.y) return;
+    const int T = clips[0].x;
+    const int t = span.x + int(group.x);
+    const float pos = float(group.x);
     for (int i = int(tid); i < HALF_D; i += TG_SIZE) {
         float c_ang;
         float s_ang = metal::sincos(pos * INV_FREQ[i], c_ang);
@@ -891,7 +898,7 @@ kernel void nax_flash_d160_tiled(
     const device bfloat* K [[buffer(1)]],
     const device bfloat* V [[buffer(2)]],
     device bfloat* O [[buffer(3)]],
-    constant int32_t& T [[buffer(4)]],
+    constant int2* clips [[buffer(4)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -904,12 +911,15 @@ kernel void nax_flash_d160_tiled(
     constexpr int ROWS_PER_SG = 8;
     constexpr int BK_ITERS = 4;
 
+    const int2 span = clips[1 + tgp.z];
+    const int T = span.y;
+    if (int(tgp.x) * BQ >= T) return;
     const int q_tile = int(tgp.x);
     const int h = int(tgp.y);
     const int q_off = q_tile * BQ;
     const int rows = min(BQ, T - q_off);
     const bool full_q = (rows == BQ);
-    const int64_t head_base = int64_t(h) * T * 160;
+    const int64_t head_base = (int64_t(h) * clips[0].x + span.x) * 160;
 
     threadgroup float S_tg[BQ * BK];
     threadgroup bfloat P_tg[BQ * BK];
@@ -1244,8 +1254,9 @@ kernel void nax_oproj_coop_64x32(
     const int tile_m = int(tgp) % tiles_m;
     const int tile_n = int(tgp) / tiles_m;
 
-    int m_off = tile_m * TSM;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+    // Let the bounded tensor store handle a partial tile without
+    // writing rows owned by the preceding threadgroup.
+    const int m_off = tile_m * TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -1309,9 +1320,9 @@ kernel void glu_dwconv1d_k9_bn_silu(
     const device float* BN_SCALE [[buffer(2)]],
     const device float* BN_BIAS [[buffer(3)]],
     device bfloat* OUT [[buffer(4)]],
-    constant int32_t& T [[buffer(5)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint2 ltid [[thread_position_in_threadgroup]])
+    constant int2* clips [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 ltid [[thread_position_in_threadgroup]])
 {
     constexpr int TILE_T = 32;
     constexpr int TILE_C = 32;
@@ -1320,6 +1331,11 @@ kernel void glu_dwconv1d_k9_bn_silu(
 
     const int c = int(tgp.x) * TILE_C + int(ltid.x);
     const int t0 = int(tgp.y) * TILE_T;
+    const int2 span = clips[1 + tgp.z];
+    const int T = span.y;
+    if (t0 >= T) return;
+    AB += span.x * (2 * D);
+    OUT += span.x * D;
     const int cx = int(ltid.x);
     const int ty = int(ltid.y);
 

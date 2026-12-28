@@ -145,7 +145,7 @@ struct AllPipes {
     fused_swiglu_quant_i8: Pipe,
     w8a8_64x64_bi: Pipe,
     w8a8_dksk_32x32_k2_bi: Pipe,
-    w8a8_64x32_bi_rh: Pipe,
+    w8a8_64x64_bi_rh: Pipe,
     w8a8_dksk_32x32_k4_bi_rh: Pipe,
     w8a8_64x64: Pipe,
     w8a8_dksk_32x32_k2: Pipe,
@@ -214,7 +214,37 @@ struct Profile {
     decoder_rows: usize,
 }
 
+// Only combine clips that individually select the long-sequence kernels.
+// The split-K and short attention kernels use different reduction orders.
+const SHORT_FRAMES: usize = 256;
+const ENCODER_GROUP: usize = 8;
+
+// Metal reads this as an int2 header followed by (first frame, frame count)
+// pairs. Projections see a dense matrix. Temporal kernels use each clip's span.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FrameLayout {
+    total: i32,
+    longest: i32,
+    spans: [[i32; 2]; ENCODER_GROUP],
+}
+
+#[derive(Clone, Copy)]
+struct Clip {
+    slot: usize,
+    mel: usize,
+    frames: usize,
+    start: usize,
+}
+
+impl Clip {
+    fn byte_offset(&self) -> u64 {
+        (self.start * HIDDEN * size_of::<u16>()) as u64
+    }
+}
+
 pub struct CohereMetalEngine {
+    pending: Vec<Clip>,
     profile: Option<Profile>,
     gpu: Gpu,
     weights: PackedWeights,
@@ -291,7 +321,7 @@ impl CohereMetalEngine {
             fused_swiglu_quant_i8: enc_lib.pipeline("fused_swiglu_quant_i8_3840", &[])?,
             w8a8_64x64_bi: enc_lib.pipeline("nax_w8a8_64x64_bi", &[])?,
             w8a8_dksk_32x32_k2_bi: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2_bi", &[])?,
-            w8a8_64x32_bi_rh: enc_lib.pipeline("nax_w8a8_64x32_bi_rh", &[])?,
+            w8a8_64x64_bi_rh: enc_lib.pipeline("nax_w8a8_64x64_bi_rh", &[])?,
             w8a8_dksk_32x32_k4_bi_rh: enc_lib.pipeline("nax_w8a8_dksk_32x32_k4_bi_rh", &[])?,
             w8a8_64x64: enc_lib.pipeline("nax_w8a8_64x64", &[])?,
             w8a8_dksk_32x32_k2: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2", &[])?,
@@ -438,15 +468,16 @@ impl CohereMetalEngine {
         let mel_bf16 = gpu.buffer((MAX_MEL_T * N_MELS * 2) as u64)?;
         let sub_a = gpu.buffer(((MAX_MEL_T / 2 + 1) * 64 * 256 * 2) as u64)?;
         let sub_b = gpu.buffer(((MAX_MEL_T / 2 + 1) * 64 * 256 * 2) as u64)?;
-        let x_a = gpu.buffer((MAX_ENC_T * HIDDEN * 2) as u64)?;
-        let x_b = gpu.buffer((MAX_ENC_T * HIDDEN * 2) as u64)?;
-        let h_q = gpu.buffer((MAX_ENC_T * INTER) as u64)?;
-        let h_s = gpu.buffer((MAX_ENC_T * 4) as u64)?;
-        let gu_buf = gpu.buffer((MAX_ENC_T * 2 * INTER * 2) as u64)?;
-        let q_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
-        let k_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
-        let v_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
-        let o_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
+        let group_frames = MAX_ENC_T * slots.min(ENCODER_GROUP);
+        let x_a = gpu.buffer((group_frames * HIDDEN * 2) as u64)?;
+        let x_b = gpu.buffer((group_frames * HIDDEN * 2) as u64)?;
+        let h_q = gpu.buffer((group_frames * INTER) as u64)?;
+        let h_s = gpu.buffer((group_frames * 4) as u64)?;
+        let gu_buf = gpu.buffer((group_frames * 2 * INTER * 2) as u64)?;
+        let q_buf = gpu.buffer((HEADS * group_frames * HEAD_DIM * 2) as u64)?;
+        let k_buf = gpu.buffer((HEADS * group_frames * HEAD_DIM * 2) as u64)?;
+        let v_buf = gpu.buffer((HEADS * group_frames * HEAD_DIM * 2) as u64)?;
+        let o_buf = gpu.buffer((HEADS * group_frames * HEAD_DIM * 2) as u64)?;
         let dummy = gpu.buffer(64)?;
 
         let mem_buf = gpu.buffer((MAX_ENC_T * DEC_HIDDEN * 2) as u64)?;
@@ -517,6 +548,7 @@ impl CohereMetalEngine {
         let frontend = MelFrontend::new();
 
         Ok(Self {
+            pending: Vec::with_capacity(ENCODER_GROUP),
             profile: (std::env::var_os("ASR_PROFILE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
             .then(Profile::default),
@@ -589,6 +621,31 @@ impl CohereMetalEngine {
         let base = slot * MAX_MEL_T * N_MELS;
         self.mel_f32.write_features(base, &mel[..t * N_MELS]);
         let frames = t.div_ceil(8);
+        anyhow::ensure!(frames <= MAX_ENC_T, "too many encoder frames");
+        let single = frames <= SHORT_FRAMES;
+        if single {
+            self.flush_encoder()?;
+        }
+        let start = self
+            .pending
+            .last()
+            .map_or(0, |last| last.start + last.frames);
+        self.pending.push(Clip {
+            slot,
+            mel: t,
+            frames,
+            start,
+        });
+        if single || self.pending.len() == ENCODER_GROUP.min(self.slots) {
+            self.flush_encoder()?;
+        }
+        Ok(frames as u32)
+    }
+
+    fn flush_encoder(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let prompt = self.tokenizer.prompt_tokens("en", false)?;
         let m = prompt.len();
         anyhow::ensure!(m <= PROMPT_STRIDE, "prompt too long");
@@ -596,17 +653,29 @@ impl CohereMetalEngine {
             self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(&prompt);
         }
         let mut cb = self.gpu.begin_cb(false)?;
-        self.encode_subsampler(&mut cb, t, t.div_ceil(2), t.div_ceil(4), frames, slot)?;
-        for layer in &self.enc_layers {
-            self.encode_enc_layer(&mut cb, layer, frames)?;
+        // One command buffer owns the shared scratch until all clips have
+        // populated their individual cross-attention caches and prompt IDs.
+        let mut layout = FrameLayout::default();
+        for (span, clip) in layout.spans.iter_mut().zip(&self.pending) {
+            self.encode_subsampler(&mut cb, clip)?;
+            *span = [clip.start as i32, clip.frames as i32];
+            layout.total += clip.frames as i32;
+            layout.longest = layout.longest.max(clip.frames as i32);
         }
-        self.encode_post_encoder(&mut cb, frames, slot)?;
-        self.matrix_step(&mut cb, m, 0, frames, slot, &[[0; 2]; WIDTH], 0)?;
+        for layer in &self.enc_layers {
+            self.encode_enc_layer(&mut cb, layer, &layout)?;
+        }
+        for clip in &self.pending {
+            self.encode_post_encoder(&mut cb, clip)?;
+            self.matrix_step(&mut cb, m, 0, clip.frames, clip.slot, &[[0; 2]; WIDTH], 0)?;
+        }
         self.queued.push(cb.commit()?);
-        Ok(frames as u32)
+        self.pending.clear();
+        Ok(())
     }
 
     pub fn prompts(&mut self, first: &mut [u32]) -> Result<()> {
+        self.flush_encoder()?;
         for command in self.queued.drain(..) {
             let ms = command.wait()?;
             if let Some(profile) = self.profile.as_mut() {
@@ -647,15 +716,15 @@ impl CohereMetalEngine {
         Ok(self.tokenizer.decode(&tokens))
     }
 
-    fn encode_subsampler(
-        &self,
-        cb: &mut CmdEncoder,
-        mel_t: usize,
-        h1: usize,
-        h2: usize,
-        enc_t: usize,
-        slot: usize,
-    ) -> Result<()> {
+    fn encode_subsampler(&self, cb: &mut CmdEncoder, clip: &Clip) -> Result<()> {
+        let Clip {
+            slot,
+            mel: mel_t,
+            frames: enc_t,
+            ..
+        } = *clip;
+        let h1 = mel_t.div_ceil(2);
+        let h2 = mel_t.div_ceil(4);
         let w = &self.weights.buf;
         let count = (mel_t * N_MELS) as u32;
         cb.set_pipeline(&self.pipes.f32_to_bf16);
@@ -743,19 +812,24 @@ impl CohereMetalEngine {
         cb.set_buf(0, &self.sub_b, 0)?;
         cb.set_buf(1, w, self.sub_off.lin_w)?;
         cb.set_buf(2, w, self.sub_off.lin_b)?;
-        cb.set_buf(3, &self.x_a, 0)?;
+        cb.set_buf(3, &self.x_a, clip.byte_offset())?;
         cb.set_bytes(4, &t_i32)?;
         cb.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
         Ok(())
     }
 
-    fn encode_post_encoder(&self, cb: &mut CmdEncoder, enc_t: usize, slot: usize) -> Result<()> {
+    fn encode_post_encoder(&self, cb: &mut CmdEncoder, clip: &Clip) -> Result<()> {
+        let Clip {
+            slot,
+            frames: enc_t,
+            ..
+        } = *clip;
         let w = &self.weights.buf;
         let t_i32 = enc_t as i32;
 
         // 1) Final encoder out_norm: x_a -> x_b
         cb.set_pipeline(&self.pipes.rmsnorm_bf16);
-        cb.set_buf(0, &self.x_a, 0)?;
+        cb.set_buf(0, &self.x_a, clip.byte_offset())?;
         cb.set_buf(1, w, self.enc_out_norm_w)?;
         cb.set_buf(2, &self.x_b, 0)?;
         cb.dispatch((enc_t as u32, 1, 1), (160, 1, 1));
@@ -868,10 +942,10 @@ impl CohereMetalEngine {
             n: HIDDEN as i32,
             _pad: 0,
         };
-        if t_len > 256 {
-            enc.set_pipeline(&self.pipes.w8a8_64x32_bi_rh);
+        if t_len > SHORT_FRAMES {
+            enc.set_pipeline(&self.pipes.w8a8_64x64_bi_rh);
             let tiles_m = (t_len as u32).div_ceil(64);
-            let tiles_n = (HIDDEN as u32) / 32;
+            let tiles_n = (HIDDEN as u32) / 64;
             enc.set_buf(0, &self.h_q, 0)?;
             enc.set_buf(1, w, dn_w)?;
             enc.set_buf(2, w, dn_s)?;
@@ -898,7 +972,15 @@ impl CohereMetalEngine {
         Ok(())
     }
 
-    fn encode_enc_layer(&self, enc: &mut CmdEncoder, l: &EncLayerOff, t_len: usize) -> Result<()> {
+    fn encode_enc_layer(
+        &self,
+        enc: &mut CmdEncoder,
+        l: &EncLayerOff,
+        layout: &FrameLayout,
+    ) -> Result<()> {
+        let t_len = layout.total as usize;
+        let longest = layout.longest as u32;
+        let count = self.pending.len() as u32;
         let m = t_len as i32;
         let w = &self.weights.buf;
 
@@ -965,14 +1047,14 @@ impl CohereMetalEngine {
         enc.set_buf(4, &self.q_buf, 0)?;
         enc.set_buf(5, &self.k_buf, 0)?;
         enc.set_buf(6, &self.v_buf, 0)?;
-        enc.set_bytes(7, &m)?;
-        enc.dispatch((t_len as u32, 1, 1), (256, 1, 1));
+        enc.set_bytes(7, layout)?;
+        enc.dispatch((longest, count, 1), (256, 1, 1));
 
         let (flash_pipe, bq, n_sgs) = if t_len <= 64 {
             (&self.pipes.flash_q16_k64, 16u32, 2u32)
         } else if t_len <= 128 {
             (&self.pipes.flash_q32_k128, 32u32, 4u32)
-        } else if t_len <= 256 {
+        } else if t_len <= SHORT_FRAMES {
             (&self.pipes.flash_q16_k256, 16u32, 4u32)
         } else {
             (&self.pipes.flash_tiled, 32u32, 4u32)
@@ -982,13 +1064,17 @@ impl CohereMetalEngine {
         enc.set_buf(1, &self.k_buf, 0)?;
         enc.set_buf(2, &self.v_buf, 0)?;
         enc.set_buf(3, &self.o_buf, 0)?;
-        enc.set_bytes(4, &m)?;
+        if t_len > SHORT_FRAMES {
+            enc.set_bytes(4, layout)?;
+        } else {
+            enc.set_bytes(4, &m)?;
+        }
         enc.dispatch(
-            ((t_len as u32).div_ceil(bq), HEADS as u32, 1),
+            (longest.div_ceil(bq), HEADS as u32, count),
             (n_sgs * 32, 1, 1),
         );
 
-        if t_len <= 256 {
+        if t_len <= SHORT_FRAMES {
             if let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref() {
                 enc.set_pipeline(p32x16);
                 let tiles_m = (t_len as u32).div_ceil(32);
@@ -1049,7 +1135,7 @@ impl CohereMetalEngine {
             n: (2 * HIDDEN) as i32,
             _pad: 0,
         };
-        if t_len > 256 {
+        if t_len > SHORT_FRAMES {
             enc.set_pipeline(&self.pipes.w8a8_64x64_bi);
             let tiles_m = (t_len as u32).div_ceil(64);
             enc.set_buf(0, &self.h_q, 0)?;
@@ -1107,9 +1193,9 @@ impl CohereMetalEngine {
         enc.set_buf(2, w, l.bn_scale)?;
         enc.set_buf(3, w, l.bn_bias)?;
         enc.set_buf(4, &self.o_buf, 0)?;
-        enc.set_bytes(5, &m)?;
+        enc.set_bytes(5, layout)?;
         enc.dispatch(
-            ((HIDDEN as u32) / 32, (t_len as u32).div_ceil(32), 1),
+            ((HIDDEN as u32) / 32, longest.div_ceil(32), count),
             (32, 4, 1),
         );
 
@@ -1119,7 +1205,7 @@ impl CohereMetalEngine {
             n: HIDDEN as i32,
             _pad: 0,
         };
-        if t_len > 256 {
+        if t_len > SHORT_FRAMES {
             enc.set_pipeline(&self.pipes.w8a16_64x32_bi_r1);
             let tiles_m = (t_len as u32).div_ceil(64);
             enc.set_buf(0, &self.o_buf, 0)?;
