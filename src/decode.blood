@@ -44,7 +44,8 @@ priv fn collect(mut rows: Vec<Lane>, active: Vec<u32>, ids: Vec<u32>, steps: u64
 
 priv fn decode(mut frames: Vec<u32>, matrix: u64, burst: u64) -> bool needs { Metal } {
     let results: Vec<u32> = []
-    for _ in 0..256 { results.push(0) }
+    let capacity = frames.len() * burst
+    for _ in 0..capacity { results.push(0) }
     let rows: Vec<Lane> = []
     if Metal.prompts(mut results.items.slice_mut(0,frames.len())) < 0 { return false }
     for i in 0..frames.len() { rows.push(lane(frames[i],results[i])) }
@@ -55,7 +56,7 @@ priv fn decode(mut frames: Vec<u32>, matrix: u64, burst: u64) -> bool needs { Me
         if active.is_empty() { break }
         if depth >= 511 { return false }
         let steps = std.num.min(burst, 511-depth)
-        if Metal.advance(active.view_of(), depth, steps, matrix, mut results.items.slice_mut(0,256)) < 0 { return false }
+        if Metal.advance(active.view_of(), depth, steps, matrix, mut results.items.slice_mut(0,capacity)) < 0 { return false }
         collect(mut rows, active, results, steps)
         depth += steps
     }

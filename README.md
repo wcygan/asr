@@ -17,7 +17,6 @@ for smoke tests and benchmarks. See [build and model](#build-and-model) for vers
 ```sh
 git clone https://github.com/wcygan/asr.git
 cd asr
-git checkout v0.1.0
 make verify
 # Point at the directory containing model.safetensors and tokenizer.json.
 export ASR_MODEL="$HOME/models/cohere-transcribe-2.0/48365bd7"
@@ -158,7 +157,96 @@ The workload comprised two long English meeting recordings in M4A format.
 FFmpeg decoded 138,583,005 mono samples, or 2 h 24 min 21.44 s, yielding 336
 segments. No recordings, transcripts or model weights are included.
 
-### Results on this M5 Max
+### Decoder throughput on M5 Max
+
+The current default processes **128 clips per batch** with four dependent
+steps per submission. It keeps the v0.1.0 vector kernels and greedy arithmetic.
+The wider dispatch gives the GPU more independent rows to work on between
+synchronizations. It also creates more opportunities to reuse the same weights
+from cache. Actual DRAM traffic was not measured.
+
+On the same 336-segment workload, alternating the pinned v0.1.0 executable
+and the new build in three pairs gave the following wall times. All six outputs
+were identical to the original 145,125-byte reference, including the file paths,
+timestamps, text and punctuation.
+
+| Build | Run 1 | Run 2 | Run 3 | Median | Audio seconds per wall second |
+|---|---:|---:|---:|---:|---:|
+| v0.1.0, 32 slots | 12.48 s | 13.22 s | 13.72 s | 13.22 s | 655 |
+| Current, 128 slots | 11.40 s | 11.39 s | 12.34 s | 11.40 s | 760 |
+
+That is **1.16× throughput** and **13.8% less elapsed time**. Compare within
+this run series. Other jobs on the GPU and clock speeds change absolute times
+substantially. We tracked changes in decoded text and did no human scoring.
+
+#### What changed
+
+* A 128-bit mask tracks active cache slots. A compact eight-ID stride stores
+  each prompt's predictions. Once Blood has read the prompts, the same
+  1,024-ID allocation holds up to eight steps across 128 clips. The CPU allocates
+  only the result space needed by this batch.
+* Each self-attention cache holds 520 positions, enough for the prompt and
+  maximum generation length. v0.1.0 allocated 1,024 per clip. Per-slot key and
+  value storage for self-attention falls from 16 to 8.125 MiB. Projection scratch
+  now scales with the maximum active width. The two attention caches together
+  reserve 2,880 MiB at 128 slots, up from 972 MiB for the original 32. Use
+  `--batch 32` for lower memory and earlier output on short jobs.
+* In a paired experiment each projection loaded a 16-byte weight vector once
+  for two clips. We replayed each burst through both kernels, alternating which
+  ran first. All 31,052 row-steps agreed on token IDs, including work after
+  the end marker inside a burst. Metal measured 3.52 s for the two-row kernel
+  versus 3.37 s for the original under the same wide schedule. We kept the
+  original. Reducing explicit loads alone did not improve execution time.
+
+#### Measure the remaining cost
+
+Set `ASR_PROFILE=1` in batched mode for a JSON summary on stderr. Times sum
+Metal command-buffer intervals. Encoder timing includes prompt processing.
+Decoder rows count every executed row-step, including discarded tokens.
+The CLI still emits only JSONL on stdout.
+
+```sh
+ASR_PROFILE=1 ./asr --batch 32 ./recordings/*.m4a > /dev/null
+ASR_PROFILE=1 ./asr --batch 128 ./recordings/*.m4a > /dev/null
+python3 bench/compare.py --reference /path/to/asr-v0.1.0 --repeat 3 ./recordings/*.m4a
+```
+
+Use the original v0.1.0 binary as the reference. The script checks both
+executable hashes before and after the run. Pass `--expect-sha256 DIGEST` to
+also require an independently saved JSONL digest. Keep paths and input order
+identical. A mismatch exits nonzero even if both executables agree.
+
+### How much faster can the decoder make this workload?
+
+A separate profile on the same two files measured the following. GPU times
+are command-buffer durations. Each run includes 31,052 executed decoder rows.
+
+| Width | Submissions | Sequential steps | Decoder | Encoder + prompt | Wall |
+|---|---:|---:|---:|---:|---:|
+| 32 | 379 | 1,516 | 5.11 s | 8.49 s | 14.03 s |
+| 128 | 108 | 432 | 3.32 s | 8.78 s | 12.38 s |
+
+With all other work held fixed in that 128-slot run, eliminating the entire
+decoder GPU interval would leave **9.06 s** (1.37× maximum additional
+speedup from this interval alone). This is an optimistic estimate for this
+schedule. Further gains depend heavily on encoding and prompt processing.
+The machine's true throughput limit is unknown.
+
+The projection matrices contain 14 MiB of INT8 weights per layer times eight
+layers plus a 16 MiB vocabulary projection, or 128 MiB per step. In a model
+where each step streams one complete copy from DRAM and all rows share it,
+432 steps cost about 58 GB, or 94 ms at the 40-core M5 Max's
+[614 GB/s peak bandwidth](https://support.apple.com/en-ca/148302).
+That estimate excludes attention, activations, computation and command costs.
+There is no guarantee of one DRAM read per step. Cache residency across steps
+could lower it, and cache misses within a step could raise it.
+
+A test build with a higher slot limit measured 3.18 s of decoder time at 128,
+3.08 s at 256 and 3.07 s at 336 in one sweep. Going from 128 to 336 would
+reserve another 4,680 MiB in attention caches. We stopped at 128 given those
+diminishing gains.
+
+### Historical v0.1.0 results on this M5 Max
 
 The shared decoder ran **1.88× faster** than four independent
 workers. It processed 484 seconds of audio per wall second,
@@ -195,12 +283,12 @@ the shared decoder. Both use the same model, frontend, cuts and greedy rule.
 | Queue submissions, 32 clips, 8 steps | 16.93 | 0 |
 | Matrix projections, 32 clips, 4 steps | 14.29 | 18 |
 
-These are individual development runs. Use the repeated results above for
+These are individual development runs. Use the repeated comparisons above for
 planning. There was no consistent gain from unrolling the attention loop
 4 or 8 times. The experimental `--matrix 32` mode uses tiled matrix operations
 for decoder projections. Its arithmetic changed words, so it remains opt-in.
-The default is equivalent to `--batch 32 --burst 4`. Smaller batches reduce
-latency to first output and memory use. Try widths 1–32 and bursts 1–8.
+The current default is equivalent to `--batch 128 --burst 4`. Smaller batches reduce
+latency to first output and memory use. Try widths 1–128 and bursts 1–8.
 
 **Reproducibility fix.** Identical PCM sometimes yielded two slightly different
 sets of log-mel features. This changed 60 of 336 segments on the full workload.

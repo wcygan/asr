@@ -23,7 +23,7 @@ def run(*args, pad=0, code=0):
 
 
 def main():
-    require(not run("--batch", "33", "bad", code=2), "accepted bad width")
+    require(not run("--batch", "129", "bad", code=2), "accepted bad width")
     run("--help")
     with tempfile.TemporaryDirectory(dir=EXE.parent) as tmp:
         files = [(str(Path(tmp) / name), n) for name, n in [
@@ -36,7 +36,7 @@ def main():
         reference = run("--workers", "1", *names)
         rows = validate(reference, files, [])
         require(len(rows) == 4 and rows[2]["text"] == "", "short audio or exact window")
-        for opts in [[], ["--batch", "3", "--burst", "1"], ["--batch", "2", "--burst", "8"]]:
+        for opts in [[], ["--batch","33"], ["--batch", "3", "--burst", "1"], ["--batch", "2", "--burst", "8"]]:
             require(run(*opts, *names) == reference, opts)
         bad = Path(tmp) / "bad.m4a"
         bad.write_bytes(b"bad data")

@@ -22,7 +22,10 @@ const DEC_HEADS: usize = 8;
 const DEC_KV_HEADS: usize = 4;
 const DEC_HEAD_DIM: usize = 128;
 const VOCAB_SIZE: usize = 16384;
-const MAX_KV: usize = 1024;
+// Self-attention only retains the prompt plus the allowed generation.
+// Decoder scratch is indexed by active row, never by token position.
+const MAX_STEPS: usize = 512;
+const MAX_KV: usize = PROMPT_STRIDE + MAX_STEPS;
 const MAX_MEL_T: usize = 3600; // 36 s @ 100 Hz
 const MAX_ENC_T: usize = 460; // 36 s @ 12.5 Hz
 
@@ -194,10 +197,25 @@ struct AllPipes {
 const SELF_BYTES: u64 = (DEC_KV_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64;
 const CROSS_BYTES: u64 = (DEC_LAYERS * DEC_HEADS * MAX_ENC_T * DEC_HEAD_DIM * 2) as u64;
 pub const BURST: usize = 8;
-pub const WIDTH: usize = 32;
+pub const WIDTH: usize = 128;
+// Prompt outputs and decode bursts never overlap. One arena holds either
+// WIDTH short prompts or BURST full-width autoregressive steps.
+const PROMPT_STRIDE: usize = 8;
+const OUTPUT_IDS: usize = WIDTH * BURST;
+const _: () = assert!(PROMPT_STRIDE <= BURST);
 type Rows = [[u32; 2]; WIDTH];
 
+#[derive(Default, serde::Serialize)]
+struct Profile {
+    encoder_and_prompt_ms: f64,
+    decoder_ms: f64,
+    decoder_submissions: usize,
+    decoder_steps: usize,
+    decoder_rows: usize,
+}
+
 pub struct CohereMetalEngine {
+    profile: Option<Profile>,
     gpu: Gpu,
     weights: PackedWeights,
     _residency: ResidencySet,
@@ -246,23 +264,23 @@ pub struct CohereMetalEngine {
     cv_buf: Buf,       // [8, 8, MAX_ENC_T, 128] bf16
     sk_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
     sv_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
-    dec_ids: Buf,      // [MAX_KV] u32
-    dec_x_a: Buf,      // [MAX_KV, 1024] bf16
-    dec_x_b: Buf,      // [MAX_KV, 1024] bf16
-    dec_h: Buf,        // [MAX_KV, 1024] bf16
-    dec_qkv: Buf,      // [MAX_KV, 2048] bf16
-    dec_q: Buf,        // [8, MAX_KV, 128] bf16
-    dec_att: Buf,      // [MAX_KV, 1024] bf16
-    dec_gu: Buf,       // [MAX_KV, 6144] bf16
-    dec_mid: Buf,      // [MAX_KV, 3072] bf16
-    dec_logits: Buf,   // [MAX_KV, 16384] bf16
-    dec_out_ids: Buf,  // [MAX_KV] u32
+    dec_ids: Buf,      // [WIDTH] u32
+    dec_x_a: Buf,      // [WIDTH, 1024] bf16
+    dec_x_b: Buf,      // [WIDTH, 1024] bf16
+    dec_h: Buf,        // [WIDTH, 1024] bf16
+    dec_qkv: Buf,      // [WIDTH, 2048] bf16
+    dec_q: Buf,        // [8, WIDTH, 128] bf16
+    dec_att: Buf,      // [WIDTH, 1024] bf16
+    dec_gu: Buf,       // [WIDTH, 6144] bf16
+    dec_mid: Buf,      // [WIDTH, 3072] bf16
+    dec_logits: Buf,   // [WIDTH, 16384] bf16
+    dec_out_ids: Buf,  // [OUTPUT_IDS] u32
 }
 
 impl CohereMetalEngine {
     pub fn open(model_dir: &Path, slots: usize) -> Result<Self> {
         let gpu = Gpu::open()?;
-        anyhow::ensure!((1..=32).contains(&slots), "invalid slot count");
+        anyhow::ensure!((1..=WIDTH).contains(&slots), "invalid slot count");
         let weights = PackedWeights::load_from_raw_model(&gpu, model_dir)?;
         let enc_lib = gpu.compile_library(ENCODER_MSL, true)?;
         let dec_lib = gpu.compile_library(DECODER_MSL, true)?;
@@ -443,17 +461,17 @@ impl CohereMetalEngine {
             sk_bufs.push(gpu.buffer((slots * DEC_KV_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?);
             sv_bufs.push(gpu.buffer((slots * DEC_KV_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?);
         }
-        let dec_ids = gpu.buffer((MAX_KV * 4) as u64)?;
-        let dec_x_a = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
-        let dec_x_b = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
-        let dec_h = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
-        let dec_qkv = gpu.buffer((MAX_KV * 2048 * 2) as u64)?;
-        let dec_q = gpu.buffer((DEC_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?;
-        let dec_att = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
-        let dec_gu = gpu.buffer((MAX_KV * 6144 * 2) as u64)?;
-        let dec_mid = gpu.buffer((MAX_KV * DEC_INTER * 2) as u64)?;
-        let dec_logits = gpu.buffer((MAX_KV * VOCAB_SIZE * 2) as u64)?;
-        let dec_out_ids = gpu.buffer((MAX_KV * 4) as u64)?;
+        let dec_ids = gpu.buffer((WIDTH * 4) as u64)?;
+        let dec_x_a = gpu.buffer((WIDTH * DEC_HIDDEN * 2) as u64)?;
+        let dec_x_b = gpu.buffer((WIDTH * DEC_HIDDEN * 2) as u64)?;
+        let dec_h = gpu.buffer((WIDTH * DEC_HIDDEN * 2) as u64)?;
+        let dec_qkv = gpu.buffer((WIDTH * 2048 * 2) as u64)?;
+        let dec_q = gpu.buffer((DEC_HEADS * WIDTH * DEC_HEAD_DIM * 2) as u64)?;
+        let dec_att = gpu.buffer((WIDTH * DEC_HIDDEN * 2) as u64)?;
+        let dec_gu = gpu.buffer((WIDTH * 6144 * 2) as u64)?;
+        let dec_mid = gpu.buffer((WIDTH * DEC_INTER * 2) as u64)?;
+        let dec_logits = gpu.buffer((WIDTH * VOCAB_SIZE * 2) as u64)?;
+        let dec_out_ids = gpu.buffer((OUTPUT_IDS * 4) as u64)?;
 
         let mut res_bufs: Vec<&Buf> = vec![
             &weights.buf,
@@ -499,6 +517,9 @@ impl CohereMetalEngine {
         let frontend = MelFrontend::new();
 
         Ok(Self {
+            profile: (std::env::var_os("ASR_PROFILE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Profile::default),
             gpu,
             weights,
             _residency: residency,
@@ -570,6 +591,7 @@ impl CohereMetalEngine {
         let frames = t.div_ceil(8);
         let prompt = self.tokenizer.prompt_tokens("en", false)?;
         let m = prompt.len();
+        anyhow::ensure!(m <= PROMPT_STRIDE, "prompt too long");
         if self.queued.is_empty() {
             self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(&prompt);
         }
@@ -586,13 +608,19 @@ impl CohereMetalEngine {
 
     pub fn prompts(&mut self, first: &mut [u32]) -> Result<()> {
         for command in self.queued.drain(..) {
-            command.wait()?;
+            let ms = command.wait()?;
+            if let Some(profile) = self.profile.as_mut() {
+                profile.encoder_and_prompt_ms += ms;
+            }
         }
         let m = self.tokenizer.prompt_tokens("en", false)?.len();
-        anyhow::ensure!(first.len() <= self.slots && m <= WIDTH, "prompt capacity");
-        let ids = self.dec_out_ids.as_slice::<u32>(MAX_KV);
+        anyhow::ensure!(
+            first.len() <= self.slots && m <= PROMPT_STRIDE,
+            "prompt capacity"
+        );
+        let ids = self.dec_out_ids.as_slice::<u32>(OUTPUT_IDS);
         for (i, v) in first.iter_mut().enumerate() {
-            *v = ids[i * WIDTH + m - 1];
+            *v = ids[i * PROMPT_STRIDE + m - 1];
         }
         Ok(())
     }
@@ -1373,7 +1401,11 @@ impl CohereMetalEngine {
         cb.set_buf(
             1,
             &self.dec_out_ids,
-            ((if batched { step } else { slot }) * WIDTH * 4) as u64,
+            ((if batched {
+                step * WIDTH
+            } else {
+                slot * PROMPT_STRIDE
+            }) * 4) as u64,
         )?;
         cb.dispatch((m as u32, 1, 1), (256, 1, 1));
 
@@ -1558,12 +1590,12 @@ impl CohereMetalEngine {
                 && lanes.len() == 3 * m
                 && (1..=BURST).contains(&steps)
                 && out.len() >= steps * m
-                && depth + steps <= 512,
+                && depth + steps <= MAX_STEPS,
             "bad batch dimensions"
         );
         let offset = self.tokenizer.prompt_tokens("en", false)?.len() + depth;
         let mut rows = [[0; 2]; WIDTH];
-        let mut mask = 0u32;
+        let mut mask = 0u128;
         for (i, chunk) in lanes.chunks_exact(3).enumerate() {
             let (slot, t, tok) = (chunk[0], chunk[1], chunk[2]);
             anyhow::ensure!(
@@ -1586,7 +1618,13 @@ impl CohereMetalEngine {
                 self.vector_step(&mut cb, m, offset + step, &rows, step)?;
             }
         }
-        cb.commit()?.wait()?;
+        let ms = cb.commit()?.wait()?;
+        if let Some(profile) = self.profile.as_mut() {
+            profile.decoder_ms += ms;
+            profile.decoder_submissions += 1;
+            profile.decoder_steps += steps;
+            profile.decoder_rows += steps * m;
+        }
         let ids = self.dec_out_ids.as_slice::<u32>(WIDTH * steps);
         for step in 0..steps {
             out[step * m..(step + 1) * m].copy_from_slice(&ids[step * WIDTH..step * WIDTH + m]);
@@ -1597,6 +1635,13 @@ impl CohereMetalEngine {
 
 impl Drop for CohereMetalEngine {
     fn drop(&mut self) {
+        if let Some(profile) = &self.profile {
+            if profile.decoder_submissions > 0 {
+                if let Ok(json) = serde_json::to_string(profile) {
+                    eprintln!("asr profile {json}");
+                }
+            }
+        }
         for c in self.queued.drain(..) {
             let _ = c.wait();
         }

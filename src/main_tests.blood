@@ -19,7 +19,7 @@ test "invalid command lines do not start a Metal session" {
         assert run(["--workers"]) == 2
         assert run(["--batch","4","--burst"]) == 2
         assert run(["--batch","0","x"]) == 2
-        assert run(["--batch","33","x"]) == 2
+        assert run(["--batch","129","x"]) == 2
         assert run(["--matrix","4","--burst","9","x"]) == 2
         assert run(["--workers","7","x"]) == 2
         assert run(["--workers","one","x"]) == 2
@@ -47,12 +47,12 @@ test "time-major burst ignores padding after EOS and preserves physical slots" {
 }
 
 test "slot lifetime independent of burst size" (seed: u64) {
-    let count = 1 + seed % 32
+    let count = 1 + seed % 128
     let burst = 1 + (seed / 7) % 8
     let rows: Vec<Lane> = []
     for i in 0..count { rows.push(lane(400, 100 + i.to_u32())) }
     let depth: u64 = 0
-    while depth < 40 {
+    while depth < 136 {
         let active = pack(rows)
         if active.is_empty() { break }
         let ids: Vec<u32> = []
@@ -71,4 +71,22 @@ test "slot lifetime independent of burst size" (seed: u64) {
         assert rows[i].tokens.len() == i + 1
         for t in rows[i].tokens { assert t == 100 + i.to_u32() }
     }
+}
+
+test "last slot stays addressable in a full eight-step burst" {
+    let rows: Vec<Lane> = []
+    let ids: Vec<u32> = []
+    for i in 0..128 { rows.push(lane(300, 100 + i.to_u32())) }
+    for step in 0..8 {
+        for i in 0..128 {
+            if i < 127 { ids.push(3) }
+            else { ids.push(400 + step.to_u32()) }
+        }
+    }
+    let all = pack(rows)
+    collect(mut rows, all, ids, 8)
+    let active = pack(rows)
+    assert active.len() == 3
+    assert active[0] == 127
+    assert active[2] == 407
 }

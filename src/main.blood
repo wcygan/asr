@@ -12,6 +12,8 @@ extern service Metal {
 }
 
 priv const WINDOW: u64 = 512000
+priv const MAX_BATCH: u64 = 128
+priv const MAX_BURST: u64 = 8
 
 // Cut near a quiet point. Scan 200 ms windows at 40 ms intervals,
 // sampling every eighth frame. The original PCM is never resampled here.
@@ -133,7 +135,7 @@ priv fn transcribe(args: Vec<str>, file: u64, cfg: Config, mut q: Queue, mut pcm
 
 priv fn run(args: Vec<str>) -> u8 needs { Metal, std.sys.Stdio } {
     let workers: u64 = 4
-    let width: u64 = 32
+    let width: u64 = MAX_BATCH
     let matrix: u64 = 0
     let burst: u64 = 4
     let first: u64 = 0
@@ -144,17 +146,17 @@ priv fn run(args: Vec<str>) -> u8 needs { Metal, std.sys.Stdio } {
     }
     if args.len() >= 2 && (args[0] == "--batch" || args[0] == "--matrix") {
         width = std.num.parse_u64(args[1]) ?? 0
-        if width == 0 || width > 32 { return 2 }
+        if width == 0 || width > MAX_BATCH { return 2 }
         if args[0] == "--matrix" { matrix = 1 }
         first = 2
         if args.len() >= 4 && args[2] == "--burst" {
             burst = std.num.parse_u64(args[3]) ?? 0
-            if burst == 0 || burst > 8 { return 2 }
+            if burst == 0 || burst > MAX_BURST { return 2 }
             first = 4
         }
     }
     if args.len() <= first || workers == 0 || workers > 6 || args[0] == "--help" {
-        std.sys.Stdio.eprintln("usage: asr [--workers 1..6 | (--batch|--matrix) 1..32 [--burst 1..8]] FILE... > segments.jsonl")
+        std.sys.Stdio.eprintln("usage: asr [--workers 1..6 | (--batch|--matrix) 1..128 [--burst 1..8]] FILE... > segments.jsonl")
         if args.len() > 0 && args[0] == "--help" { return 0 }
         return 2
     }
