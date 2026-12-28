@@ -1,0 +1,74 @@
+test "incomplete window remains intact" {
+    let samples: Vec<i16> = [1, 2, 3]
+    assert boundary(samples.view_of()) == 3
+}
+
+test "quiet gap wins over earliest boundary" {
+    let samples: Vec<i16> = []
+    for i in 0..WINDOW {
+        if i >= 398400 && i < 401600 { samples.push(0) }
+        else { samples.push(32000) }
+    }
+    assert boundary(samples.view_of()) == 400000
+}
+
+test "invalid command lines do not start a Metal session" {
+    provide { std.sys.Host, Metal } {
+        assert run([]) == 2
+        assert run(["--burst","4","x"]) == 2
+        assert run(["--workers"]) == 2
+        assert run(["--batch","4","--burst"]) == 2
+        assert run(["--batch","0","x"]) == 2
+        assert run(["--batch","33","x"]) == 2
+        assert run(["--matrix","4","--burst","9","x"]) == 2
+        assert run(["--workers","7","x"]) == 2
+        assert run(["--workers","one","x"]) == 2
+    }
+}
+
+test "time-major burst ignores padding after EOS and preserves physical slots" {
+    let rows: Vec<Lane> = [lane(100,7), lane(85,3), lane(70,9), lane(0,0)]
+    let active = pack(rows)
+    assert active.len() == 6
+    assert active[3] == 2
+    let ids: Vec<u32> = [3,10,66,11,77,12]
+    collect(mut rows, active, ids, 3)
+    assert rows[0].done
+    assert rows[0].tokens.len() == 1
+    assert rows[1].tokens.len() == 0
+    assert rows[2].tokens.len() == 4
+    let compact = pack(rows)
+    assert compact.len() == 3
+    assert compact[0] == 2
+    assert compact[1] == 70
+    assert compact[2] == 12
+    collect(mut rows, compact, [3], 1)
+    assert pack(rows).is_empty()
+}
+
+test "slot lifetime independent of burst size" (seed: u64) {
+    let count = 1 + seed % 32
+    let burst = 1 + (seed / 7) % 8
+    let rows: Vec<Lane> = []
+    for i in 0..count { rows.push(lane(400, 100 + i.to_u32())) }
+    let depth: u64 = 0
+    while depth < 40 {
+        let active = pack(rows)
+        if active.is_empty() { break }
+        let ids: Vec<u32> = []
+        for k in 0..burst {
+            for j in 0..(active.len()/3) {
+                let slot = active[3*j]
+                if depth + k == slot.to_u64() { ids.push(3) }
+                else { ids.push(100 + slot) }
+            }
+        }
+        collect(mut rows,active,ids,burst)
+        depth += burst
+    }
+    for i in 0..count {
+        assert rows[i].done
+        assert rows[i].tokens.len() == i + 1
+        for t in rows[i].tokens { assert t == 100 + i.to_u32() }
+    }
+}

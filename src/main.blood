@@ -1,0 +1,184 @@
+extern service Metal {
+    fn start(workers: u64, width: u64) -> i64 = "asr_start"
+    fn open(path: [u8]) -> i64 = "asr_open"
+    fn fill(mut samples: [i16]) -> i64 = "asr_fill"
+    fn push(samples: [i16]) -> i64 = "asr_push"
+    fn pop(mut text: [u8]) -> i64 = "asr_pop"
+    fn prompts(mut ids: [u32]) -> i64 = "asr_prompts"
+    fn prepare(samples: [i16], slot: u64) -> i64 = "asr_prepare"
+    fn advance(active: [u32], depth: u64, steps: u64, matrix: u64, mut result: [u32]) -> i64 = "asr_advance"
+    fn finish(ids: [u32]) -> i64 = "asr_finish"
+    fn close() = "asr_close"
+}
+
+priv const WINDOW: u64 = 512000
+
+// Cut near a quiet point. Scan 200 ms windows at 40 ms intervals,
+// sampling every eighth frame. The original PCM is never resampled here.
+priv fn boundary(samples: [i16]) -> u64 {
+    if samples.len() < WINDOW { return samples.len() }
+    let best = std.u64.MAX
+    let cut: u64 = 336000
+    for k in 0..225 {
+        let center = 336000 + k * 640
+        let energy: u64 = 0
+        for j in 0..400 {
+            let x = samples[center - 1600 + j * 8].to_i64()
+            energy += (x * x).to_u64()
+        }
+        if energy < best {
+            cut = center
+            best = energy
+        }
+    }
+    cut
+}
+
+@derive(std.Json)
+priv struct Segment {
+    source: str
+    start_sample: u64
+    end_sample: u64
+    text: str
+}
+
+@derive(Copy)
+priv struct Span {
+    file: u64
+    start: u64
+    end: u64
+}
+
+priv struct Queue {
+    spans: Vec<Span>
+    frames: Vec<u32>
+    next: u64
+    buffer: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Config {
+    width: u64
+    matrix: u64
+    burst: u64
+    workers: u64
+}
+
+priv fn emit(path: str, start: u64, end: u64, mut buf: Vec<u8>) -> bool needs { Metal, std.sys.Stdio } {
+    let size = Metal.pop(mut buf.items.slice_mut(0, buf.len()))
+    if size < 0 { return false }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..size.to_u64()]) catch {
+        std.Malformed { .. } => { return false }
+    }
+    let row = Segment { source: path.clone(), start_sample: start, end_sample: end, text: move text }
+    let line = std.json.encode(row)
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => { return false } }
+    true
+}
+
+// Each slot carries its own file identity. Batches can straddle file boundaries.
+priv fn flush(mut q: Queue, args: Vec<str>, cfg: Config) -> bool needs { Metal, std.sys.Stdio } {
+    if !q.frames.is_empty() && !decode(mut q.frames, cfg.matrix, cfg.burst) { return false }
+    while q.next < q.spans.len() {
+        let i = q.next
+        if !emit(args[q.spans[i].file], q.spans[i].start, q.spans[i].end, mut q.buffer) { return false }
+        q.next += 1
+    }
+    q.next = 0
+    q.spans.clear()
+    true
+}
+
+priv fn transcribe(args: Vec<str>, file: u64, cfg: Config, mut q: Queue, mut pcm: Vec<i16>) -> bool needs { Metal, std.sys.Stdio } {
+    if args[file].is_empty() || Metal.open(args[file]) < 0 { return false }
+    let start: u64 = 0
+    let kept: u64 = 0
+    while true {
+        let got = Metal.fill(mut pcm.items.slice_mut(kept, WINDOW))
+        if got < 0 { return false }
+        let total = kept + got.to_u64()
+        if total == 0 { break }
+        let cut = boundary(pcm.view_of()[0..total])
+        if cfg.width == 0 {
+            if Metal.push(pcm.view_of()[0..cut]) < 0 { return false }
+        } else {
+            let frames = Metal.prepare(pcm.view_of()[0..cut], q.frames.len())
+            if frames < 0 { return false }
+            q.frames.push(frames.to_u32())
+        }
+        q.spans.push(Span { file: file, start: start, end: start + cut })
+        start += cut
+        if cfg.width > 0 && q.frames.len() == cfg.width {
+            if !flush(mut q, args, cfg) { return false }
+        }
+        // Keep enough work queued for the independent-worker baseline.
+        if cfg.width == 0 && q.spans.len() - q.next >= cfg.workers * 3 {
+            let i = q.next
+            if !emit(args[q.spans[i].file], q.spans[i].start, q.spans[i].end, mut q.buffer) { return false }
+            q.next += 1
+            if q.next == 256 {
+                let rest = q.spans.slice(q.next, q.spans.len())
+                q.spans = move rest
+                q.next = 0
+            }
+        }
+        kept = total - cut
+        for j in 0..kept {
+            let sample = pcm[j+cut]
+            pcm[j] = sample
+        }
+    }
+    start > 0
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Metal, std.sys.Stdio } {
+    let workers: u64 = 4
+    let width: u64 = 32
+    let matrix: u64 = 0
+    let burst: u64 = 4
+    let first: u64 = 0
+    if args.len() >= 2 && args[0] == "--workers" {
+        width = 0
+        workers = std.num.parse_u64(args[1]) ?? 0
+        first = 2
+    }
+    if args.len() >= 2 && (args[0] == "--batch" || args[0] == "--matrix") {
+        width = std.num.parse_u64(args[1]) ?? 0
+        if width == 0 || width > 32 { return 2 }
+        if args[0] == "--matrix" { matrix = 1 }
+        first = 2
+        if args.len() >= 4 && args[2] == "--burst" {
+            burst = std.num.parse_u64(args[3]) ?? 0
+            if burst == 0 || burst > 8 { return 2 }
+            first = 4
+        }
+    }
+    if args.len() <= first || workers == 0 || workers > 6 || args[0] == "--help" {
+        std.sys.Stdio.eprintln("usage: asr [--workers 1..6 | (--batch|--matrix) 1..32 [--burst 1..8]] FILE... > segments.jsonl")
+        if args.len() > 0 && args[0] == "--help" { return 0 }
+        return 2
+    }
+    if args[first].starts_with("--") {
+        std.sys.Stdio.eprintln("asr: unexpected option. See --help")
+        return 2
+    }
+    defer Metal.close()
+    if Metal.start(workers,width) < 0 { return 1 }
+    let pcm: Vec<i16> = []
+    for _ in 0..WINDOW { pcm.push(0) }
+    let q = Queue { spans: [], frames: [], next: 0, buffer: [] }
+    for _ in 0..65536 { q.buffer.push(0) }
+    let cfg = Config { width: width, matrix: matrix, burst: burst, workers: workers }
+    for i in first..args.len() {
+        if !transcribe(args, i, cfg, mut q, mut pcm) {
+            std.sys.Stdio.eprintln("asr: failed to transcribe ${args[i]}")
+            return 1
+        }
+    }
+    if !flush(mut q, args, cfg) { return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Metal } { run(std.os.args()) }
+}

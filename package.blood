@@ -1,0 +1,14 @@
+Package {
+    name: "asr"
+    src: "src"
+    entry: "main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["asr_*"]
+        macos: Link {
+            lib_dirs: ["native/target/release"]
+            libs: ["asr_metal"]
+            frameworks: ["Foundation", "Metal", "Accelerate", "Security", "CoreFoundation"]
+        }
+    }
+}

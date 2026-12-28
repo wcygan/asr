@@ -1,0 +1,67 @@
+// One row per original segment. Slot numbers never move when we compact.
+priv struct Lane {
+    frames: u32
+    tokens: Vec<u32>
+    done: bool
+}
+
+priv fn lane(frames: u32, first: u32) -> Lane {
+    let done = frames == 0 || first == 3
+    let tokens: Vec<u32> = []
+    if !done { tokens.push(first) }
+    Lane { frames: frames, tokens: move tokens, done: done }
+}
+
+// Encode the active rows as triples (cache slot, encoder length, last token).
+priv fn pack(rows: Vec<Lane>) -> Vec<u32> {
+    let active: Vec<u32> = []
+    for i in 0..rows.len() {
+        if !rows[i].done {
+            active.push(i.to_u32())
+            active.push(rows[i].frames)
+            active.push(rows[i].tokens[rows[i].tokens.len()-1])
+        }
+    }
+    active
+}
+
+// Steps are time-major. A slot can finish anywhere inside the burst.
+// Ignore speculative output after the first end marker.
+priv fn collect(mut rows: Vec<Lane>, active: Vec<u32>, ids: Vec<u32>, steps: u64) {
+    let width = active.len() / 3
+    for j in 0..width {
+        let i = active[j*3].to_u64()
+        for k in 0..steps {
+            let token = ids[k*width+j]
+            if token == 3 {
+                rows[i].done = true
+                break
+            }
+            rows[i].tokens.push(token)
+        }
+    }
+}
+
+priv fn decode(mut frames: Vec<u32>, matrix: u64, burst: u64) -> bool needs { Metal } {
+    let results: Vec<u32> = []
+    for _ in 0..256 { results.push(0) }
+    let rows: Vec<Lane> = []
+    if Metal.prompts(mut results.items.slice_mut(0,frames.len())) < 0 { return false }
+    for i in 0..frames.len() { rows.push(lane(frames[i],results[i])) }
+    frames.clear()
+    let depth: u64 = 0
+    while true {
+        let active = pack(rows)
+        if active.is_empty() { break }
+        if depth >= 511 { return false }
+        let steps = std.num.min(burst, 511-depth)
+        if Metal.advance(active.view_of(), depth, steps, matrix, mut results.items.slice_mut(0,256)) < 0 { return false }
+        collect(mut rows, active, results, steps)
+        depth += steps
+    }
+    for row in rows {
+        if Metal.finish(row.tokens.view_of()) < 0 { return false }
+    }
+    rows.clear()
+    true
+}
